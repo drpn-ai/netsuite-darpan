@@ -365,7 +365,7 @@ class NetSuiteOrderExtractionServiceContractTests {
                 }
 
                 // counts
-                Map summary = KeepArtifacts.readSummary(extract)
+                Map summary = KeepArtifacts.forExtract(extract)
                 long builtIn = ((List<Map>) summary.builtIn).sum { ((it.setAsideCount ?: 0) as long) } as long
                 assertEquals(todayMetadata.recordCount as long, summary.keptCount as long, "${name}: kept count")
                 assertEquals((todayMetadata.unkeyedLinesSetAside ?: 0) as long, builtIn, "${name}: unkeyed lines set aside")
