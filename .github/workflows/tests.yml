@@ -27,7 +27,7 @@ jobs:
   tests:
     name: netsuite-darpan test suite (JDK 21, H2)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20   # about twice the first run's cold-cache time (DAR-OPS-030, 2026-11-29)
     steps:
       - name: Check out netsuite-darpan (code under test)
         uses: actions/checkout@v5
@@ -79,6 +79,29 @@ jobs:
       - name: Run netsuite-darpan test suite
         working-directory: darpan-backend
         run: ./gradlew --no-daemon --console=plain :runtime:component:netsuite-darpan:test
+
+      # Gradle prints nothing for a passing test here, and a Test task that matched no test still passes. This prints what
+      # ran from the per-class XML, lists every skip by name, and fails the job if no test ran at all.
+      - name: Summarise test results (fails if no test ran)
+        if: success() || failure()
+        env:
+          RESULTS: darpan-backend/runtime/component/netsuite-darpan/build/test-results/test
+        run: |
+          python3 - <<'PY'
+          import glob, os, sys, xml.etree.ElementTree as ET
+          files = glob.glob(os.path.join(os.environ["RESULTS"], "TEST-*.xml"))
+          totals = dict(tests=0, failures=0, errors=0, skipped=0)
+          for name in files:
+              suite = ET.parse(name).getroot()
+              for key in totals:
+                  totals[key] += int(suite.get(key, 0))
+              for case in suite.iter("testcase"):
+                  if case.find("skipped") is not None:
+                      print("skipped:", case.get("classname"), ">", case.get("name"))
+          print(f"{len(files)} classes, " + ", ".join(f"{v} {k}" for k, v in totals.items()))
+          if totals["tests"] == 0:
+              print("::error::no test ran"); sys.exit(1)
+          PY
 
       - name: Upload test reports
         if: always()
