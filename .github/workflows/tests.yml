@@ -1,0 +1,93 @@
+name: Component tests
+
+# DAR-OPS-030: this repo's CI ran only a secret scan (secret-scan.yml), so a red suite here (or a darpan change that broke this
+# component) went unseen until someone ran it by hand; during the 3.6.0 cut that hid two real reds. This job assembles the
+# same backend darpan's CI builds and runs this component's own test task on every push to main and every PR.
+#
+# Assembly: darpan's own .github/scripts/place-components.sh, the one list of components the platform needs (the
+# drpn-ai moqui-framework fork at master, moqui-sftp, moqui-jexl at its pinned tag, and every Darpan component at
+# main). The script places darpan from a checkout at component-darpan, so darpan main is cloned there; it also clones
+# this repo at main, which is then swapped for the commit under test. A change to that list therefore reaches every
+# component's CI without editing each one.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Same policy as darpan's ci.yml (DAR-OPS-015): a run on main finishes and a newer push waits; an older PR run is cancelled.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: netsuite-darpan test suite (JDK 21, H2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out netsuite-darpan (code under test)
+        uses: actions/checkout@v5
+        with:
+          path: component-netsuite-darpan
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Gradle
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('component-netsuite-darpan/build.gradle') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      # The drpn-ai FORK, never moqui/moqui-framework: its master carries the login self-deadlock fix upstream lacks.
+      # darpan's ci.yml and both darpan-docker-config Dockerfiles track the same branch (see the note in darpan's ci.yml).
+      - name: Clone Moqui framework (drpn-ai fork, master)
+        run: |
+          git clone --depth 1 --branch master https://github.com/drpn-ai/moqui-framework.git darpan-backend
+          git -C darpan-backend log --oneline -1
+
+      - name: Download Moqui runtime (must precede component placement)
+        working-directory: darpan-backend
+        run: ./gradlew --no-daemon --console=plain getRuntime
+
+      - name: Place components (darpan main + every sibling, then this commit in place of netsuite-darpan main)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch main https://github.com/drpn-ai/darpan.git component-darpan
+          git -C component-darpan log --oneline -1
+          bash component-darpan/.github/scripts/place-components.sh
+          rm -rf darpan-backend/runtime/component/netsuite-darpan
+          mv component-netsuite-darpan darpan-backend/runtime/component/netsuite-darpan
+
+      # As in darpan's ci.yml: the moqui-gql, moqui-rules and moqui-jexl jars are built by name (nothing in the build graph
+      # depends on them, and Moqui loads them from the component lib at run time), then the seed data goes into H2.
+      - name: Load seed data into the embedded H2 database
+        working-directory: darpan-backend
+        run: ./gradlew --no-daemon --console=plain :runtime:component:moqui-gql:jar :runtime:component:moqui-rules:jar :runtime:component:moqui-jexl:jar load
+
+      - name: Run netsuite-darpan test suite
+        working-directory: darpan-backend
+        run: ./gradlew --no-daemon --console=plain :runtime:component:netsuite-darpan:test
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: netsuite-darpan-test-reports
+          # The raw XML as well as the HTML: a Test task reports BUILD SUCCESSFUL even when it matched zero tests,
+          # so the per-class XML is the proof of what ran.
+          path: |
+            darpan-backend/runtime/component/netsuite-darpan/build/reports/tests/test/
+            darpan-backend/runtime/component/netsuite-darpan/build/test-results/test/
+          if-no-files-found: ignore
