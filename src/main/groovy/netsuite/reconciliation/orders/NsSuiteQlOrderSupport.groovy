@@ -1,5 +1,6 @@
 package netsuite.reconciliation.orders
 
+import darpan.common.BoundedDecimal
 import darpan.facade.common.OutboundHttpPolicy
 import darpan.reconciliation.flowchart.LifecycleStageCompiler
 import groovy.json.JsonOutput
@@ -842,7 +843,9 @@ class NsSuiteQlOrderSupport {
         return listed.split(/\|/).collect { String entry ->
             List<String> parts = entry.split(/\^/, 3).toList()
             String amount = text(parts.size() > 1 ? parts[1] : null)
-            try { amount = amount ? new BigDecimal(amount).toPlainString() : null } catch (NumberFormatException ignored) { }
+            // OC242: one darpan's BoundedDecimal cannot bound (1E999999999, NaN) stays as written, never written out in full
+            BigDecimal number = BoundedDecimal.exact(amount)
+            if (number != null) amount = number.toPlainString()
             [tranId: text(parts[0]), amount: amount, status: text(parts.size() > 2 ? parts[2] : null)] as Map<String, String>
         }
     }

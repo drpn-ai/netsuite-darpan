@@ -1,6 +1,7 @@
 package netsuite.reconciliation.orders
 
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 
 import static org.junit.jupiter.api.Assertions.assertEquals
 import static org.junit.jupiter.api.Assertions.assertFalse
@@ -818,6 +819,16 @@ class NsSuiteQlQueryTemplateTest {
                 fromTable: "transaction", dateColumn: "trandate"], fields), "2026-08-01", "2026-09-01")
         assertTrue(records.contains("CASE WHEN transaction.type = 'SalesOrd' AND transaction.status = 'F'"), records)
         assertTrue(records.contains("WHERE dk.previousdoc = transaction.id AND dd.type = 'CustDep')"), records)
+    }
+
+    // DAR-OPS-029 (OC242, security): a deposit amount darpan's BoundedDecimal cannot bound stays as NetSuite wrote it, never
+    // a billion digits. Red by construction, not run red: before OC242 each allocates about 1 GB on a shared test lane.
+    @Test
+    @Timeout(10)
+    void aLinkedRecordAmountItCannotBoundStaysAsWritten() {
+        assertEquals(["1E999999999", "100E2147483647", "NaN", "60.00", "0.83", "1"],
+                NsSuiteQlOrderSupport.linkedRecords("A^1E999999999^S|B^100E2147483647^S|C^NaN^S|D^60.00^S|E^.83^S|F^1.000000000000000000000^S")
+                        .collect { it.amount })
     }
 
     // DAR-UI-080 (Aditi: "customer deposit info from NS", its number, amount and status): a sales order lists its deposits.
