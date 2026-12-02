@@ -511,6 +511,19 @@ class NsSuiteQlOrderSupportTest {
         assertTrue(thrown.message.contains("ran past 3 pages"), thrown.message)
     }
 
+    /** Security review (b597cca): a max id near a long's end cannot wrap a range's bound; the read still ends with every row. */
+    @Test
+    void aMaxIdNearALongsEndNeitherWrapsARangeNorLoops() {
+        List<Integer> ids = [1, 2, 3, 40_000_000]
+        List<String> sent = []
+        StringWriter out = new StringWriter()
+        NsSuiteQlOrderSupport.streamOrdersToWriter(out, [spec: salesOrderSpec(), fromDate: "2026-08-01", toDate: "2026-09-01",
+                pageSize: 2, sliceTable: "transaction"], slicedNetSuite(idRows(ids), sent, Long.MAX_VALUE))
+        assertEquals(ids.collect { it.toString() }, writtenIds(out))
+        assertTrue(sent.every { !(it =~ /< -\d/) }, "no negative bound")
+        assertTrue(sent.size() < 40, "${sent.size()} requests")
+    }
+
     /** SALES_LINES: ranges are on the order id, so an order's lines split across pages inside a range are all read. */
     @Test
     void salesLinesInIdRangesKeepEveryLineOfAnOrder() {

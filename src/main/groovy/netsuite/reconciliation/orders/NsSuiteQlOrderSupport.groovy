@@ -2040,14 +2040,18 @@ class NsSuiteQlOrderSupport {
                 below = rangeEnd(from, width, maxId)
                 inRange = 0
             }
-            if (pagesWithRows >= maxPages) throw pageCeiling(maxPages, pageSize)
+            // a hard bound on all requests too (empty ranges included): at most ~32 widening steps fit in a long's ids
+            if (pagesWithRows >= maxPages || pages >= maxPages + MAX_EMPTY_RANGE_REQUESTS) throw pageCeiling(maxPages, pageSize)
         }
     }
 
-    /** DAR-BE-443. Where a range from `from` of `width` ends: null (open above) once it would reach past maxId. */
+    /** DAR-BE-443. Requests beyond the page ceiling allowed for empty ranges (each four times wider: log4 of a long's ids). */
+    static final int MAX_EMPTY_RANGE_REQUESTS = 64
+
+    /** DAR-BE-443. Where a range from `from` of `width` ends: null (open above) once it would reach past maxId, or past a long. */
     private static Long rangeEnd(long from, long width, long maxId) {
-        long end = from + width
-        return end > maxId ? null : Long.valueOf(end)
+        if (width > maxId - from) return null
+        return Long.valueOf(from + width)
     }
 
     /**
@@ -2056,8 +2060,9 @@ class NsSuiteQlOrderSupport {
      * aim at once, since a narrower range only costs requests. Never under one id.
      */
     static long nextRangeWidth(long width, int rowsInRange, int target) {
-        long aimed = rowsInRange <= 0 ? width * 4L : (long) Math.ceil(width * (double) target / (double) rowsInRange)
-        return Math.max(1L, Math.min(width * 4L, aimed))
+        long aimed = rowsInRange <= 0 ? Long.MAX_VALUE : (long) Math.min((double) Long.MAX_VALUE, Math.ceil(width * (double) target / (double) rowsInRange))
+        long widest = width > Long.MAX_VALUE.intdiv(4L) ? Long.MAX_VALUE : width * 4L
+        return Math.max(1L, Math.min(widest, aimed))
     }
 
     /**
