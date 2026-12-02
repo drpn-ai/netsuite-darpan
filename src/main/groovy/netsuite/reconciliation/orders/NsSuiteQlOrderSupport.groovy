@@ -1999,7 +1999,8 @@ class NsSuiteQlOrderSupport {
      * (unbounded) finds where the window starts; each range is then sized by how many rows the last one held (about a page's
      * worth: wider across sparse ids, narrower in dense ones); keyset paging continues inside a range that holds more than a page;
      * the range that reaches past maxId is open above, so a row past the max read at the start (added during the read, or a
-     * wrong max) is still read. Without maxId it is eachPage. Answers the pages read.
+     * wrong max) is still read. The page ceiling counts pages that held rows. Without maxId it is eachPage. Answers the pages
+     * read, empty ranges included.
      */
     static int eachPageInIdRanges(String query, int pageSize, int maxPages, Closure pageFetcher, Long maxId, Closure onPage) {
         if (maxId == null) return eachPage(query, pageSize, maxPages, pageFetcher, onPage)
@@ -2010,6 +2011,8 @@ class NsSuiteQlOrderSupport {
         long width = 0L
         int inRange = 0
         int pages = 0
+        // the ceiling counts pages that held rows: an empty range is a step across sparse ids, each four times wider, so they end
+        int pagesWithRows = 0
         while (true) {
             Map page = (Map) pageFetcher.call(pagedQuery(query, keys, last, from, below), pageSize, 0)
             pages++
@@ -2021,6 +2024,7 @@ class NsSuiteQlOrderSupport {
             }
             if (!items.isEmpty()) last = pageKeyOf((Map) items.get(items.size() - 1), keys.size())
             inRange += items.size()
+            if (!items.isEmpty()) pagesWithRows++
             if (from == null) {
                 if (!more) return pages
                 long first = Long.parseLong(pageKeyOf((Map) items.get(0), keys.size())[0])
@@ -2036,7 +2040,7 @@ class NsSuiteQlOrderSupport {
                 below = rangeEnd(from, width, maxId)
                 inRange = 0
             }
-            if (pages >= maxPages) throw pageCeiling(maxPages, pageSize)
+            if (pagesWithRows >= maxPages) throw pageCeiling(maxPages, pageSize)
         }
     }
 

@@ -476,6 +476,41 @@ class NsSuiteQlOrderSupportTest {
         assertTrue(sent.every { !it.startsWith("SELECT MAX(id)") && SuiteQlKeysetFake.range(it) == null }, sent.toString())
     }
 
+    /** Review (b597cca): a NetSuite that ignored the range and answered rows past it still gives every row once, in order. */
+    @Test
+    void rowsAnsweredOutsideTheRangeAreNeitherLostNorReadTwice() {
+        List<Map> rows = idRows((1..9).toList() + [300, 301, 302, 9000])
+        StringWriter out = new StringWriter()
+        NsSuiteQlOrderSupport.streamOrdersToWriter(out, [spec: salesOrderSpec(), fromDate: "2026-08-01", toDate: "2026-09-01",
+                pageSize: 3, sliceTable: "transaction"], { String q, int limit, int offset ->
+            if (q.startsWith("SELECT MAX(id)")) return [items: [[darpan_max_id: "9500"]], hasMore: false]
+            // the keyset predicate honoured, the id range ignored
+            List<Long> last = SuiteQlKeysetFake.after(q)
+            List<Map> later = rows.findAll { last == null || (it.id as Long) > last[0] }
+            [items: later.take(limit).collect { new LinkedHashMap(it) + [darpan_page_key: it.id] }, hasMore: later.size() > limit]
+        })
+        assertEquals(rows*.id, writtenIds(out))
+    }
+
+    /**
+     * Review (b597cca): the page ceiling counts the pages that held rows. An empty range is a step across sparse ids (each one
+     * four times wider, so they end), and counting them failed a read with few real pages.
+     */
+    @Test
+    void thePageCeilingCountsPagesWithRowsNotEmptyRanges() {
+        List<Integer> ids = [1, 2, 3, 4, 50_000_000]
+        StringWriter out = new StringWriter()
+        Map result = NsSuiteQlOrderSupport.streamOrdersToWriter(out, [spec: salesOrderSpec(), fromDate: "2026-08-01", toDate: "2026-09-01",
+                pageSize: 2, maxPages: 5, sliceTable: "transaction"], slicedNetSuite(idRows(ids), [], 60_000_000))
+        assertEquals(ids.collect { it.toString() }, writtenIds(out), "many empty ranges, three pages with rows: within a ceiling of 5")
+        IllegalStateException thrown = assertThrows(IllegalStateException) {
+            NsSuiteQlOrderSupport.streamOrdersToWriter(new StringWriter(), [spec: salesOrderSpec(), fromDate: "2026-08-01",
+                    toDate: "2026-09-01", pageSize: 1, maxPages: 3, sliceTable: "transaction"],
+                    slicedNetSuite(idRows((1..10).toList()), [], 10))
+        }
+        assertTrue(thrown.message.contains("ran past 3 pages"), thrown.message)
+    }
+
     /** SALES_LINES: ranges are on the order id, so an order's lines split across pages inside a range are all read. */
     @Test
     void salesLinesInIdRangesKeepEveryLineOfAnOrder() {
