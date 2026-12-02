@@ -1970,19 +1970,111 @@ class NsSuiteQlOrderSupport {
         return keys
     }
 
-    /** The query for the page after last (null: the first page): the keys selected as PAGE_KEY/PAGE_KEY_2 and the rows after last. */
-    static String pagedQuery(String query, List<String> keys, List<String> last) {
+    /**
+     * The query for the page after last (null: the first page): the keys selected as PAGE_KEY/PAGE_KEY_2 and the rows after last.
+     * DAR-BE-443: with from, only the rows whose first key is in [from, below) (below null: open above), so NetSuite reads that id
+     * range by its index instead of scanning the whole window.
+     */
+    static String pagedQuery(String query, List<String> keys, List<String> last, Long from = null, Long below = null) {
         java.util.regex.Matcher head = query =~ /^SELECT (DISTINCT )?/
         if (!head.find()) throw new IllegalArgumentException("A paged NetSuite query must start with SELECT")
         StringBuilder selected = new StringBuilder()
         for (int i = 0; i < keys.size(); i++) selected.append(keys[i]).append(" AS ").append(i == 0 ? PAGE_KEY : PAGE_KEY_2).append(", ")
         String out = query.substring(0, head.end()) + selected + query.substring(head.end())
-        if (last == null) return out
-        String after = keys.size() == 1 ? "${keys[0]} > ${last[0]}".toString() :
-                "(${keys[0]} > ${last[0]} OR (${keys[0]} = ${last[0]} AND ${keys[1]} > ${last[1]}))".toString()
+        List<String> conditions = []
+        if (from != null) conditions.add("${keys[0]} >= ${from}".toString())
+        if (from != null && below != null) conditions.add("${keys[0]} < ${below}".toString())
+        if (last != null) conditions.add(keys.size() == 1 ? "${keys[0]} > ${last[0]}".toString() :
+                "(${keys[0]} > ${last[0]} OR (${keys[0]} = ${last[0]} AND ${keys[1]} > ${last[1]}))".toString())
+        if (conditions.isEmpty()) return out
         int at = out.lastIndexOf("ORDER BY ")
         String before = out.substring(0, at)
-        return before + (before.endsWith(" ") ? "" : " ") + "AND " + after + " " + out.substring(at)
+        return before + (before.endsWith(" ") ? "" : " ") + "AND " + conditions.join(" AND ") + " " + out.substring(at)
+    }
+
+    /**
+     * DAR-BE-443. eachPage, but after the first page each page is bounded by an id range on the first page key (pagedQuery's from
+     * and below). Prod probe 2026-12-02 (GORJANA, a month of sales lines): NetSuite takes ~12 s a page to filter a whole window on
+     * a date column and 1-2 s for the same 1,000 lines inside an id range; Oracle: "batch large pulls by id range". The first page
+     * (unbounded) finds where the window starts; each range is then sized by how many rows the last one held (about a page's
+     * worth: wider across sparse ids, narrower in dense ones); keyset paging continues inside a range that holds more than a page;
+     * the range that reaches past maxId is open above, so a row past the max read at the start (added during the read, or a
+     * wrong max) is still read. Without maxId it is eachPage. Answers the pages read.
+     */
+    static int eachPageInIdRanges(String query, int pageSize, int maxPages, Closure pageFetcher, Long maxId, Closure onPage) {
+        if (maxId == null) return eachPage(query, pageSize, maxPages, pageFetcher, onPage)
+        List<String> keys = pageKeys(query)
+        List<String> last = null
+        Long from = null
+        Long below = null
+        long width = 0L
+        int inRange = 0
+        int pages = 0
+        while (true) {
+            Map page = (Map) pageFetcher.call(pagedQuery(query, keys, last, from, below), pageSize, 0)
+            pages++
+            List items = (List) (page?.get("items") ?: [])
+            onPage.call(items)
+            boolean more = page?.get("hasMore") == true
+            if (more && items.isEmpty()) {
+                throw new IllegalStateException("NetSuite answered an empty page and said more is coming, so the read has no row to continue after.")
+            }
+            if (!items.isEmpty()) last = pageKeyOf((Map) items.get(items.size() - 1), keys.size())
+            inRange += items.size()
+            if (from == null) {
+                if (!more) return pages
+                long first = Long.parseLong(pageKeyOf((Map) items.get(0), keys.size())[0])
+                long lastId = Long.parseLong(last[0])
+                width = Math.max(1L, (lastId - first + 1L) * 2L)
+                from = lastId
+                below = rangeEnd(from, width, maxId)
+                inRange = 0
+            } else if (!more) {
+                if (below == null) return pages
+                width = nextRangeWidth(width, inRange, pageSize)
+                from = below
+                below = rangeEnd(from, width, maxId)
+                inRange = 0
+            }
+            if (pages >= maxPages) throw pageCeiling(maxPages, pageSize)
+        }
+    }
+
+    /** DAR-BE-443. Where a range from `from` of `width` ends: null (open above) once it would reach past maxId. */
+    private static Long rangeEnd(long from, long width, long maxId) {
+        long end = from + width
+        return end > maxId ? null : Long.valueOf(end)
+    }
+
+    /**
+     * DAR-BE-443. The next range's width from the last one's: aimed at a page's worth of rows (target). It grows at most four
+     * times (an empty range: four times), so a dense stretch after a sparse one costs one wide range at most; it narrows to the
+     * aim at once, since a narrower range only costs requests. Never under one id.
+     */
+    static long nextRangeWidth(long width, int rowsInRange, int target) {
+        long aimed = rowsInRange <= 0 ? width * 4L : (long) Math.ceil(width * (double) target / (double) rowsInRange)
+        return Math.max(1L, Math.min(width * 4L, aimed))
+    }
+
+    /**
+     * DAR-BE-443. The highest id in `table`, which bounds the id ranges a read walks; null, with a warning, when NetSuite answers
+     * no number (an aggregate sometimes comes back with no row) or refuses the ask, and the read then pages as before.
+     */
+    static Long readMaxId(String table, Closure pageFetcher, List<String> warnings) {
+        requireIdentifier(table, "sliceTable")
+        Object value = null
+        try {
+            Map page = (Map) pageFetcher.call("SELECT MAX(id) AS darpan_max_id FROM ${table}".toString(), 1, 0)
+            List items = (List) (page?.get("items") ?: [])
+            value = items ? ((Map) items.get(0))?.get("darpan_max_id") : null
+        } catch (IllegalStateException e) {
+            warnings.add("NetSuite refused the highest ${table} id (${e.message?.take(200)}), so this read ran without id ranges.".toString())
+            return null
+        }
+        String text = value?.toString()?.trim()
+        if (text ==~ /\d+/) return Long.valueOf(text)
+        warnings.add("NetSuite gave no highest ${table} id, so this read ran without id ranges.".toString())
+        return null
     }
 
     /** A row's page key: the digits a SuiteQL internal id is (it reaches the next query's text, so nothing else passes). */
@@ -2044,8 +2136,12 @@ class NsSuiteQlOrderSupport {
         boolean leaveOutUnkeyed = salesLines && spec.get("lookupKeys") && options.get("conclusionLookup") == true
         // DAR-BE-157: ACTIVE_ITEMS reads the items NetSuite used for HotWax first; each item row is then live Y or N.
         Set<String> usedItems = spec.get("queryTemplate") == TEMPLATE_ACTIVE_ITEMS ? readUsedItems(spec, asOfDate, pageSize, maxPages, pageFetcher) : null
+        // DAR-BE-443: a window read walks id ranges of its table (sliceTable, sent by the extract for a live read); a read by key
+        // names its records, so it has nothing to scan.
+        String sliceTable = (String) options.get("sliceTable")
+        Long maxId = sliceTable && !spec.get("lookupKeys") ? readMaxId(sliceTable, pageFetcher, warnings) : null
         writer.write('{"records":[')
-        int pageCount = eachPage(query, pageSize, maxPages, pageFetcher) { List items ->
+        int pageCount = eachPageInIdRanges(query, pageSize, maxPages, pageFetcher, maxId) { List items ->
             List<Map<String, Object>> mapped = items.collect { Object rawRow ->
                 Map<String, Object> row = (Map<String, Object>) rawRow
                 if (usedItems != null) {
@@ -2081,6 +2177,8 @@ class NsSuiteQlOrderSupport {
                 recordCount  : recordCount,
                 warnings     : warnings,
         ] as Map<String, Object>
+        // DAR-BE-443: read in id ranges up to this id (absent: paged as before)
+        if (maxId != null) metadata.idRangesTo = maxId
         // DAR-BE-318: a dataset's daily read, by what changed since windowFrom, with no end
         if (spec.get("changedSince")) metadata.changedSince = true
         // DAR-BE-320: an audit's read of the window's records that changed since this day

@@ -388,6 +388,120 @@ class NsSuiteQlOrderSupportTest {
         assertThrows(IllegalArgumentException) { NsSuiteQlOrderSupport.pageKeys("SELECT a FROM t WHERE 1 = 1 ORDER BY UPPER(a)") }
     }
 
+    // ------------------------------------------------------------------ DAR-BE-443: id ranges
+
+    /** The page within an id range: the range on the first key, before the keyset predicate; open above when below is null. */
+    @Test
+    void aPageInAnIdRangeIsExact() {
+        String two = "SELECT t.tranid FROM transaction t JOIN transactionline tl ON tl.transaction = t.id WHERE t.type = 'SalesOrd' ORDER BY t.id, tl.id"
+        assertEquals("SELECT t.id AS darpan_page_key, tl.id AS darpan_page_key2, t.tranid FROM transaction t JOIN transactionline tl " +
+                "ON tl.transaction = t.id WHERE t.type = 'SalesOrd' AND t.id >= 5 AND t.id < 50 AND (t.id > 10 OR (t.id = 10 AND tl.id > 102)) " +
+                "ORDER BY t.id, tl.id",
+                NsSuiteQlOrderSupport.pagedQuery(two, NsSuiteQlOrderSupport.pageKeys(two), ["10", "102"], 5L, 50L))
+        String one = "SELECT tranid FROM transaction WHERE type = 'SalesOrd' ORDER BY id"
+        assertEquals("SELECT id AS darpan_page_key, tranid FROM transaction WHERE type = 'SalesOrd' AND id >= 70 AND id > 71 ORDER BY id",
+                NsSuiteQlOrderSupport.pagedQuery(one, ["id"], ["71"], 70L, null))
+    }
+
+    private static Closure slicedNetSuite(List<Map> rows, List<String> sent, Object maxId) {
+        return { String q, int limit, int offset ->
+            sent << q
+            if (q.startsWith("SELECT MAX(id)")) return [items: maxId == null ? [] : [[darpan_max_id: maxId.toString()]], hasMore: false]
+            SuiteQlKeysetFake.page(rows, q, limit, BY_ID)
+        }
+    }
+
+    private static List<Map> idRows(List<Integer> ids) {
+        return ids.collect { [id: it.toString(), custbody_hc_order_id: "O${it}".toString()] as Map }
+    }
+
+    /**
+     * NetSuite filters a whole month's window on a date column by scanning it (prod probe 2026-12-02: 12 s a page; the same
+     * 1,000 lines bounded by an id range: 1-2 s). So after its first page a read walks id ranges, as Oracle advises ("batch
+     * large pulls by id range"), widening across sparse ids and narrowing in dense ones, and the last range is open above, so
+     * nothing past the max read at the start is lost. Every row once, in order.
+     */
+    @Test
+    void aReadWalksIdRangesAndReadsEveryRowOnce() {
+        List<Integer> ids = (1..30).toList() + (1000..1010).toList() + [5000, 5999]
+        List<String> sent = []
+        StringWriter out = new StringWriter()
+        Map result = NsSuiteQlOrderSupport.streamOrdersToWriter(out, [spec: salesOrderSpec(), fromDate: "2026-08-01", toDate: "2026-09-01",
+                pageSize: 5, sliceTable: "transaction"], slicedNetSuite(idRows(ids), sent, 6000))
+
+        assertEquals(ids.collect { it.toString() }, writtenIds(out))
+        assertEquals(ids.size(), result.recordCount)
+        assertEquals("SELECT MAX(id) AS darpan_max_id FROM transaction", sent[0], "the max id is asked first")
+        List<String> pages = sent.drop(1)
+        assertNull(SuiteQlKeysetFake.range(pages[0]), "the first page finds where the window starts, unbounded")
+        assertTrue(pages.drop(1).every { SuiteQlKeysetFake.range(it) != null }, "every later page is in an id range")
+        assertTrue(pages.any { SuiteQlKeysetFake.range(it)?.get(1) != null }, "ranges bounded above")
+        assertNull(SuiteQlKeysetFake.range(pages.last())[1], "the last range is open above")
+        assertTrue(pages.size() <= 20, "sparse ids are crossed by widening, not one empty range after another: ${pages.size()} pages")
+        assertEquals(pages.size(), result.pageCount)
+    }
+
+    /** A max that is wrong or stale (rows added during the read) still loses nothing: the last range is open above. */
+    @Test
+    void rowsPastTheMaxReadAtTheStartAreStillRead() {
+        List<Integer> ids = (1..12).toList() + [40, 900]
+        StringWriter out = new StringWriter()
+        NsSuiteQlOrderSupport.streamOrdersToWriter(out, [spec: salesOrderSpec(), fromDate: "2026-08-01", toDate: "2026-09-01",
+                pageSize: 3, sliceTable: "transaction"], slicedNetSuite(idRows(ids), [], 20))
+        assertEquals(ids.collect { it.toString() }, writtenIds(out))
+    }
+
+    /** NetSuite sometimes answers an aggregate with no row: the read pages as before (unbounded), and says so. */
+    @Test
+    void noMaxIdReadsAsBeforeAndSaysSo() {
+        List<Integer> ids = (1..7).toList()
+        List<String> sent = []
+        StringWriter out = new StringWriter()
+        Map result = NsSuiteQlOrderSupport.streamOrdersToWriter(out, [spec: salesOrderSpec(), fromDate: "2026-08-01", toDate: "2026-09-01",
+                pageSize: 3, sliceTable: "transaction"], slicedNetSuite(idRows(ids), sent, null))
+        assertEquals(ids.collect { it.toString() }, writtenIds(out))
+        assertTrue(sent.drop(1).every { SuiteQlKeysetFake.range(it) == null }, "no id ranges")
+        assertTrue(((List) result.warnings).any { it.toString().contains("without id ranges") }, result.warnings.toString())
+    }
+
+    /** A read by key names its records (at most 1,000), so it has nothing to scan and is never cut into id ranges. */
+    @Test
+    void aReadByKeyIsNeverCutIntoIdRanges() {
+        Map<String, Object> spec = salesOrderSpec()
+        spec.lookupKeyField = "orderId"
+        spec.lookupKeys = ["O1", "O2"]
+        List<String> sent = []
+        NsSuiteQlOrderSupport.streamOrdersToWriter(new StringWriter(), [spec: spec, fromDate: null, toDate: null, pageSize: 3,
+                sliceTable: "transaction"], slicedNetSuite(idRows([1, 2]), sent, 10))
+        assertTrue(sent.every { !it.startsWith("SELECT MAX(id)") && SuiteQlKeysetFake.range(it) == null }, sent.toString())
+    }
+
+    /** SALES_LINES: ranges are on the order id, so an order's lines split across pages inside a range are all read. */
+    @Test
+    void salesLinesInIdRangesKeepEveryLineOfAnOrder() {
+        int seq = 0
+        Map<String, Object> spec = NsSuiteQlOrderSupport.normalizeSpec([nsSuiteQlSourceQueryId: "NS_LINES", recordType: "SalesOrd",
+                fromTable: "transaction", dateColumn: "trandate", joinKeyFieldName: "orderId", queryTemplate: "SALES_LINES",
+                lineKeyColumn: "custcol_hc_order_line_id"],
+                [[recordFieldName: "orderId", sourceColumn: "custbody_hc_order_id"], [recordFieldName: "netsuiteOrderId", sourceColumn: "tranid"]]
+                        .collect { it + [sequenceNum: ++seq] as Map<String, Object> })
+        List<List<Integer>> keys = [[10, 101], [10, 102], [10, 103], [11, 111], [11, 112], [400, 401], [400, 402], [400, 403], [401, 404]]
+        List<Map> rows = keys.collect { List<Integer> k ->
+            [order: k[0], line: k[1], custbody_hc_order_id: "M${k[0]}".toString(), order_line_id: "L${k[1]}".toString()] as Map
+        }
+        List<String> sent = []
+        StringWriter out = new StringWriter()
+        NsSuiteQlOrderSupport.streamOrdersToWriter(out, [spec: spec, fromDate: "2026-08-01", toDate: "2026-09-01", pageSize: 2,
+                sliceTable: "transaction"], { String q, int limit, int offset ->
+            sent << q
+            if (q.startsWith("SELECT MAX(id)")) return [items: [[darpan_max_id: "500"]], hasMore: false]
+            SuiteQlKeysetFake.page(rows, q, limit, { Map r -> [r.order as Long, r.line as Long] })
+        })
+        assertEquals(keys.collect { "L${it[1]}".toString() },
+                ((List<Map>) new groovy.json.JsonSlurper().parseText(out.toString()).records)*.orderLineId)
+        assertTrue(sent.drop(2).every { it.contains("AND t.id >= ") }, "ranges are on the order id")
+    }
+
     /**
      * QA D3: RECORDS sorts by the bare name id. A field aliased id that is not the id column would make ORDER BY id sort by the
      * alias while the page key reads the real id, and keyset paging would skip rows; such a field is refused.

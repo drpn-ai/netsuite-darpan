@@ -11,10 +11,18 @@ class SuiteQlKeysetFake {
     private static final String KEY = NsSuiteQlOrderSupport.PAGE_KEY
     private static final String KEY2 = NsSuiteQlOrderSupport.PAGE_KEY_2
 
-    /** The query as built, before the pager added its key columns and predicate. */
+    /** The query as built, before the pager added its key columns, its id range (DAR-BE-443) and its predicate. */
     static String baseQuery(String sent) {
         String s = sent.replaceFirst(/^SELECT (DISTINCT )?\S+ AS ${KEY}, (\S+ AS ${KEY2}, )?/, 'SELECT $1')
-        return s.replaceFirst(/AND (\(\S+ > -?\d+ OR \(\S+ = -?\d+ AND \S+ > -?\d+\)\)|\S+ > -?\d+) (?=ORDER BY [^()]*$)/, "")
+        s = s.replaceFirst(/AND (\(\S+ > -?\d+ OR \(\S+ = -?\d+ AND \S+ > -?\d+\)\)|\S+ > -?\d+) (?=ORDER BY [^()]*$)/, "")
+        return s.replaceFirst(/AND \S+ >= -?\d+ (AND \S+ < -?\d+ )?(?=ORDER BY [^()]*$)/, "")
+    }
+
+    /** DAR-BE-443. The id range a sent page is bounded by, [from, below] (below null: open above), or null when unbounded. */
+    static List<Long> range(String sent) {
+        def m = sent =~ /AND \S+ >= (-?\d+) (?:AND \S+ < (-?\d+) )?(?:AND \(?\S+ > -?\d+.*)?ORDER BY [^()]*$/
+        if (!m.find()) return null
+        return [m.group(1) as Long, m.group(2) != null ? m.group(2) as Long : null]
     }
 
     /** The last key the pager has read ([key] or [key, key2]), or null on the first page. */
@@ -31,7 +39,10 @@ class SuiteQlKeysetFake {
      */
     static Map page(List<Map> rows, String sent, int limit, Closure<List<Long>> keyOf) {
         List<Long> last = after(sent)
-        List<Map> later = rows.findAll { last == null || compare(keyOf(it), last) > 0 }.sort { a, b -> compare(keyOf(a), keyOf(b)) }
+        List<Long> bounds = range(sent)
+        List<Map> later = rows.findAll { last == null || compare(keyOf(it), last) > 0 }
+                .findAll { bounds == null || (keyOf(it)[0] >= bounds[0] && (bounds[1] == null || keyOf(it)[0] < bounds[1])) }
+                .sort { a, b -> compare(keyOf(a), keyOf(b)) }
         List<Map> items = later.take(limit).collect { Map row ->
             List<Long> key = keyOf(row)
             Map out = new LinkedHashMap(row)

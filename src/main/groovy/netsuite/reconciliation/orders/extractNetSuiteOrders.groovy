@@ -378,7 +378,10 @@ try {
                      // DAR-BE-318 (plan 3b-2b): no filters. Keep (the tenant's source filters and the unkeyed payment lines)
                      // runs in Spark over this file; only a conclusion lookup still leaves unkeyed lines out, as it always did.
                      conclusionLookup: conclusionLookup == true,
-                     pageEnricher: omsStatusEnricher],
+                     pageEnricher: omsStatusEnricher,
+                     // DAR-BE-443: a live read walks id ranges of its table (one window scan per page made a month of
+                     // sales lines ~12 s a page); a read the run snapshot answers is not NetSuite's to page.
+                     sliceTable : served == null ? querySpec.fromTable : null],
                     served != null ? served.fetch : livePage)
         }
     } finally {

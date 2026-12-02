@@ -205,11 +205,11 @@ class NetSuiteOrderExtractionServiceContractTests {
     }
 
     /** The real extract#NetSuiteOrders over these rows, three to a page; returns the extract file. */
-    private File extractThroughTheService(Map scenario) {
+    private File extractThroughTheService(Map scenario, Closure<HttpResponse<String>> netsuite = null) {
         List<Map> rows = (List<Map>) scenario.rows
         // DAR-OPS-029 S41a (OC109): pages are keyset, so the stand-in answers the rows after the query's last key; a row's key is
         // its place in the list, so the pages walk the rows in the order written here
-        NsSuiteQlPageRetry.requestForTests = { String query ->
+        NsSuiteQlPageRetry.requestForTests = netsuite ?: { String query ->
             Map page = SuiteQlKeysetFake.page(rows, query, 3, { Map r -> [(rows.indexOf(r) + 1) as Long, 0L] })
             suiteQlPage((List<Map>) page.items, page.hasMore == true)
         } as Closure<HttpResponse<String>>
@@ -392,6 +392,34 @@ class NetSuiteOrderExtractionServiceContractTests {
         }
     }
 
+    /**
+     * DAR-BE-443. A live read through the service asks NetSuite the highest id of its table first, then reads in id ranges, and
+     * writes the same records it writes paged as before (a stand-in answering the max-id ask with no row).
+     */
+    @Test
+    void aLiveReadAsksTheHighestIdAndWritesWhatAnUnrangedReadWrites() {
+        keepFixtures()
+        resetPeak()
+        Map scenario = KEEP_SCENARIOS[0]
+        List<Map> rows = (List<Map>) scenario.rows
+        Closure<List<Long>> keyOf = { Map r -> [(rows.indexOf(r) + 1) as Long, 0L] }
+        List<String> sent = []
+        Closure<HttpResponse<String>> netsuite = { boolean ranged, String query ->
+            sent << query
+            if (query.startsWith("SELECT MAX(id)")) return suiteQlPage(ranged ? [[darpan_max_id: rows.size().toString()]] : [], false)
+            Map page = SuiteQlKeysetFake.page(rows, query, 3, keyOf)
+            suiteQlPage((List<Map>) page.items, page.hasMore == true)
+        }
+        List unranged = (List) new JsonSlurper().parse(extractThroughTheService(scenario, netsuite.curry(false) as Closure<HttpResponse<String>>)).records
+        assertTrue(sent.drop(1).every { SuiteQlKeysetFake.range(it) == null }, "no max id: no ranges")
+        sent.clear()
+        List ranged = (List) new JsonSlurper().parse(extractThroughTheService(scenario, netsuite.curry(true) as Closure<HttpResponse<String>>)).records
+        assertEquals("SELECT MAX(id) AS darpan_max_id FROM transaction", sent[0])
+        assertTrue(sent.drop(2).every { SuiteQlKeysetFake.range(it) != null }, "after the first page every page is in an id range: ${sent}")
+        assertEquals(rows.size(), ranged.size())
+        assertEquals(json(unranged), json(ranged), "the same records, in the same order")
+    }
+
     // ---- DAR-BE-328: NetSuite one at a time in a peak period ------------------------------------------------------
 
     private static final String PEAK_TOKEN_URL = "https://7654321-sb1.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token"
@@ -513,6 +541,8 @@ class NetSuiteOrderExtractionServiceContractTests {
         try {
             serialFor(owner)
             NsSuiteQlPageRetry.requestForTests = { String query ->
+                // DAR-BE-443: the read first asks the highest id; answered with no row, it pages as before (two pages here)
+                if (query.startsWith("SELECT MAX(id)")) return suiteQlPage([], false)
                 if (pages.incrementAndGet() == 1) {
                     waiter[0] = Thread.start { NetSuiteReadGate.run(owner) { -> waiterRan.countDown() } }
                     // Queued behind page 1's turn: it does not run while this request is out.
