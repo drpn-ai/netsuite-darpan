@@ -276,6 +276,11 @@ class NsSuiteQlOrderSupport {
                     }
                     requireIdentifier(recordFieldName, "recordFieldName")
                     requireColumnExpression(sourceColumn, "sourceColumn for ${recordFieldName}")
+                    // DAR-BE-453: refused at save, not at the run's read.
+                    if (ADDRESSEE_ANY.matcher(sourceColumn.trim()).matches() && !ADDRESSEE.matcher(sourceColumn.trim()).matches()) {
+                        throw new IllegalArgumentException("ADDRESSEE names billingaddress and/or shippingaddress, then AS a name; " +
+                                "${recordFieldName} maps to: ${sourceColumn}")
+                    }
                     String alias = text(f.get("sourceColumnAlias")) ?: impliedAlias(sourceColumn)
                     requireIdentifier(alias, "sourceColumnAlias for ${recordFieldName}")
                     return [recordFieldName: recordFieldName, sourceColumn: sourceColumn, rowKey: alias] as Map<String, Object>
@@ -765,11 +770,24 @@ class NsSuiteQlOrderSupport {
      * facility's externalId, so a sales order's fulfillments can be counted against HotWax's shipments per location (DAR-BE-329).
      */
     static final Pattern LINKED_LOCATIONS = ~/^LINKED_LOCATIONS\(\s*([A-Za-z]+)\s*\)\s+(?i:AS)\s+([A-Za-z_][A-Za-z0-9_]*)$/
+    /**
+     * DAR-BE-453. "ADDRESSEE(billingaddress, shippingaddress) AS customer_name": the name on the record's own address, the
+     * first of those named that has one, never the address itself. A Shopify order's NetSuite customer is often one
+     * placeholder (Malbon: "1 Shopify Customer" on every order), so the person is the order's addressee. One sub-select
+     * over the record joining its addresses: NetSuite refuses a function over two sub-selects (2026-12-03, 400).
+     */
+    private static final Pattern ADDRESSEE = ~/^ADDRESSEE\(\s*(billingaddress|shippingaddress)\s*(?:,\s*(billingaddress|shippingaddress)\s*)?\)\s+(?i:AS)\s+([A-Za-z_][A-Za-z0-9_]*)$/
+    private static final Pattern ADDRESSEE_ANY = ~/(?i)^ADDRESSEE\s*\(.*/
+    private static final Map<String, List<String>> ADDRESS_TABLES = [
+            billingaddress : ["transactionBillingAddress", "adb"],
+            shippingaddress: ["transactionShippingAddress", "ads"],
+    ]
     private static final String LINE_LINK_TABLE = "nexttransactionlinelink"
 
     /** A SALES_LINES header column that is a sub-select over the line's order: every line of the order reads the same value. */
     private static boolean orderSubSelect(String col) {
         return LINKED_RECORDS.matcher(col).matches() || LINE_SUM.matcher(col).matches() || LINE_ITEMS.matcher(col).matches()
+                || ADDRESSEE.matcher(col).matches()
     }
 
     /**
@@ -825,6 +843,18 @@ class NsSuiteQlOrderSupport {
                 return ("(SELECT LISTAGG(${lr}.tranid || '^' || TO_CHAR(${lr}.foreigntotal) || '^' || BUILTIN.DF(${lr}.status), '|') " +
                         "WITHIN GROUP (ORDER BY ${lr}.id) FROM ${LINK_TABLE} ${lk} JOIN transaction ${lr} ON ${lr}.id = ${lk}.nextdoc " +
                         "WHERE ${lk}.previousdoc = ${outer}.id AND ${lr}.type = '${m.group(1)}') AS ${alias}").toString()
+            }
+            m = ADDRESSEE.matcher(col)
+            if (m.matches()) {
+                String alias = m.group(3), rec = "adx_${alias}"
+                List<String> named = [m.group(1), m.group(2)].findAll { it }.unique()
+                List<String> names = named.collect { String field -> "${ADDRESS_TABLES[field][1]}_${alias}.addressee".toString() }
+                String joins = named.collect { String field ->
+                    String a = "${ADDRESS_TABLES[field][1]}_${alias}"
+                    "LEFT JOIN ${ADDRESS_TABLES[field][0]} ${a} ON ${a}.nkey = ${rec}.${field}"
+                }.join(" ")
+                String name = names.size() == 1 ? names[0] : "COALESCE(${names.join(', ')})"
+                return "(SELECT ${name} FROM transaction ${rec} ${joins} WHERE ${rec}.id = ${outer}.id) AS ${alias}".toString()
             }
             m = DEPOSIT_WHEN.matcher(col)
             if (m.matches()) {

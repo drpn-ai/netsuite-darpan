@@ -860,6 +860,52 @@ class NsSuiteQlQueryTemplateTest {
         assertTrue(lines.contains("WHERE lk_deposits.previousdoc = t.id AND lr_deposits.type = 'CustDep') AS deposits, tl.custcol_hc_order_line_id"), lines)
     }
 
+    /**
+     * DAR-BE-453 (Aditi 2026-12-03: "dashes are unexeptable for information that is expected when order is created"). A
+     * Shopify order's NetSuite customer is often one placeholder record ("1 Shopify Customer" on every Malbon order), so the
+     * person is the order's own bill-to (else ship-to) addressee. Only the name is read, never the address. One sub-select:
+     * NetSuite refuses a function over two sub-selects (COALESCE or NVL, 400 "Invariant check ... failed"), and takes this.
+     */
+    @Test
+    void addresseeReadsTheOrdersBillToElseShipToNameOnly() {
+        Map<String, Object> spec = NsSuiteQlOrderSupport.normalizeSpec([nsSuiteQlSourceQueryId: "Q1", recordType: "SalesOrd",
+                fromTable: "transaction", dateColumn: "trandate"],
+                [[recordFieldName: "internalId", sourceColumn: "id", sequenceNum: 1],
+                 [recordFieldName: "customerName", sourceColumn: "ADDRESSEE(billingaddress, shippingaddress) AS customer_name", sequenceNum: 2]])
+        String records = NsSuiteQlOrderSupport.buildRecordsQuery(spec, "2026-08-01", "2026-09-01")
+        assertTrue(records.startsWith("SELECT id, (SELECT COALESCE(adb_customer_name.addressee, ads_customer_name.addressee) " +
+                "FROM transaction adx_customer_name " +
+                "LEFT JOIN transactionBillingAddress adb_customer_name ON adb_customer_name.nkey = adx_customer_name.billingaddress " +
+                "LEFT JOIN transactionShippingAddress ads_customer_name ON ads_customer_name.nkey = adx_customer_name.shippingaddress " +
+                "WHERE adx_customer_name.id = transaction.id) AS customer_name FROM transaction "), records)
+        assertEquals("Ada Lovelace", NsSuiteQlOrderSupport.mapRowToRecord(spec, [id: "1", customer_name: "Ada Lovelace"]).customerName)
+
+        // One address: no COALESCE.
+        String billOnly = NsSuiteQlOrderSupport.buildRecordsQuery(NsSuiteQlOrderSupport.normalizeSpec([nsSuiteQlSourceQueryId: "Q1",
+                recordType: "SalesOrd", fromTable: "transaction", dateColumn: "trandate"],
+                [[recordFieldName: "customerName", sourceColumn: "ADDRESSEE(billingaddress) AS bill_to", sequenceNum: 1]]), "2026-08-01", "2026-09-01")
+        assertTrue(billOnly.startsWith("SELECT (SELECT adb_bill_to.addressee FROM transaction adx_bill_to " +
+                "LEFT JOIN transactionBillingAddress adb_bill_to ON adb_bill_to.nkey = adx_bill_to.billingaddress " +
+                "WHERE adx_bill_to.id = transaction.id) AS bill_to FROM transaction "), billOnly)
+
+        // A sales order LINE carries its order's addressee, read over the order (t).
+        String lines = NsSuiteQlOrderSupport.buildRecordsQuery(NsSuiteQlOrderSupport.normalizeSpec([nsSuiteQlSourceQueryId: "Q2", recordType: "SalesOrd",
+                fromTable: "transaction", dateColumn: "trandate", queryTemplate: "SALES_LINES", lineKeyColumn: "custcol_hc_order_line_id",
+                joinKeyFieldName: "orderId"], [[recordFieldName: "orderId", sourceColumn: "custbody_hc_order_id", sequenceNum: 1],
+                                               [recordFieldName: "customerName", sourceColumn: "ADDRESSEE(billingaddress, shippingaddress) AS customer_name", sequenceNum: 2]]),
+                "2026-08-01", "2026-09-01")
+        assertTrue(lines.contains("WHERE adx_customer_name.id = t.id) AS customer_name"), lines)
+
+        // Anything but the two address fields is refused at save (normalizeSpec): the macro never reads another column.
+        ["ADDRESSEE(entity) AS c", "ADDRESSEE(billingaddress, entity) AS c", "ADDRESSEE() AS c", "addressee(billingaddress)"].each { String col ->
+            IllegalArgumentException e = assertThrows(IllegalArgumentException, {
+                NsSuiteQlOrderSupport.normalizeSpec([nsSuiteQlSourceQueryId: "Q1", recordType: "SalesOrd",
+                        fromTable: "transaction", dateColumn: "trandate"], [[recordFieldName: "c", sourceColumn: col, sequenceNum: 1]])
+            }, col)
+            assertTrue(e.message.contains("ADDRESSEE names billingaddress"), "${col}: ${e.message}")
+        }
+    }
+
     // DAR-UI-081 (Aditi: "add the IF id"): a sales order line names the item fulfillments that shipped it, by the line link.
     @Test
     void lineLinkedListsTheFulfillmentsOfEachLine() {
