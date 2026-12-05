@@ -1619,11 +1619,12 @@ class NsSuiteQlOrderSupport {
      * - a read by change (applyChangedSince set changedFrom) asks HOTWAX_CHANGED_ORDER_IDS_SERVICE which orders changed since
      *   the basis read's open-order snapshots (changeMarkSince, the change marks darpan kept from the last complete read;
      *   with the read's own changedSince, so HotWax also names an order imported late and dated before it) and reads them
-     *   again (applyChangedOrderIds: its cap and id checks). No changeMarkSince: refused (CHANGED_READ_REFUSED), and darpan
-     *   reads the whole window. With takeChangeMark the same call takes today's snapshot and answers its mark.
+     *   again (applyChangedOrderIds: its cap and id checks). No changeMarkSince, or a basis HotWax cannot use (basisUnusable:
+     *   a snapshot pruned, of another connection or too narrow): refused (CHANGED_READ_REFUSED), and darpan reads the whole
+     *   window, which takes a fresh mark. With takeChangeMark the same call takes today's snapshot and answers its mark.
      * - a whole-window read (no read by change, no read by key) with takeChangeMark takes today's snapshot
      *   (HOTWAX_OPEN_ORDER_SNAPSHOT_SERVICE, fromDate = changeMarkFromDate) and answers its mark, the basis of tomorrow's read.
-     * A failed HotWax ask fails the read, never a refusal: a whole-window read after it would ask the same failing HotWax for
+     * Any other failed HotWax ask fails the read, never a refusal: a whole-window read after it would ask the same failing HotWax for
      * every order of the month. callHotWax(serviceName, parameters) runs a service and answers its result map (its errors
      * included). Answers [changeMark: the mark to answer or null, hotwaxChangedOrders: [count, calls] on a read by change or null].
      */
@@ -1645,7 +1646,7 @@ class NsSuiteQlOrderSupport {
             Map<String, Object> parameters = [omsRestSourceConfigId: spec.get("omsStatusConfigId"), changeMarkSince: marks.join(","),
                                               changedSince         : changedSince, companyUserGroupId: companyUserGroupId] as Map<String, Object>
             if (taking) parameters.putAll([takeChangeMark: true, changeMarkFromDate: changeMarkFromDate])
-            Map result = askHotWax(callHotWax, HOTWAX_CHANGED_ORDER_IDS_SERVICE, parameters, "HotWax changed orders read failed")
+            Map result = askHotWax(callHotWax, HOTWAX_CHANGED_ORDER_IDS_SERVICE, parameters, "HotWax changed orders read failed", true)
             Collection<String> orderIds = (Collection<String>) (result.get("orderIds") ?: [])
             applyChangedOrderIds(spec, orderIds)
             answer.put("changeMark", taking ? text(result.get("changeMark")) : null)
@@ -1653,22 +1654,31 @@ class NsSuiteQlOrderSupport {
         } else if (taking && !spec.get("lookupKeys")) {
             Map result = askHotWax(callHotWax, HOTWAX_OPEN_ORDER_SNAPSHOT_SERVICE,
                     [omsRestSourceConfigId: spec.get("omsStatusConfigId"), fromDate: changeMarkFromDate,
-                     companyUserGroupId   : companyUserGroupId] as Map<String, Object>, "HotWax open-order snapshot failed")
+                     companyUserGroupId   : companyUserGroupId] as Map<String, Object>, "HotWax open-order snapshot failed", false)
             answer.put("changeMark", text(result.get("changeMark")))
         }
         return answer
     }
 
-    /** DAR-BE-455. One HotWax ask; anything but an ok answer (an error, a throw) is an IllegalStateException naming why. */
-    private static Map askHotWax(Closure<Map> callHotWax, String serviceName, Map<String, Object> parameters, String failure) {
+    /**
+     * DAR-BE-455. One HotWax ask; anything but an ok answer (an error, a throw) is an IllegalStateException naming why. With
+     * basisRefusal, a failed answer saying basisUnusable is a refusal instead (CHANGED_READ_REFUSED): the basis snapshots
+     * cannot be compared with, so darpan reads the whole window.
+     */
+    private static Map askHotWax(Closure<Map> callHotWax, String serviceName, Map<String, Object> parameters, String failure,
+                                 boolean basisRefusal) {
         Map result
         try {
             result = callHotWax.call(serviceName, parameters)
         } catch (RuntimeException e) {
             throw new IllegalStateException("${failure}: ${e.message ?: e.toString()}".toString(), e)
         }
-        if (!(result?.get("ok"))) throw new IllegalStateException("${failure}: ${result?.get('errors') ?: []}".toString())
-        return result
+        if (result?.get("ok")) return result
+        if (basisRefusal && result?.get("basisUnusable") == true) {
+            throw new IllegalArgumentException(("${CHANGED_READ_REFUSED}: the last complete read's HotWax snapshot cannot be used " +
+                    "(${result.get('errors') ?: []})").toString())
+        }
+        throw new IllegalStateException("${failure}: ${result?.get('errors') ?: []}".toString())
     }
 
     /**

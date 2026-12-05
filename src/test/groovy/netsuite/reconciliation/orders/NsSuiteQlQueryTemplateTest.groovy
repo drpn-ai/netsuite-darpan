@@ -2060,4 +2060,36 @@ class NsSuiteQlQueryTemplateTest {
         assertTrue(nothing.message.startsWith("HotWax open-order snapshot failed"), nothing.message)
     }
 
+    /**
+     * DAR-BE-455 review. HotWax says basisUnusable when a basis snapshot is pruned, of another connection or too narrow: the
+     * read by change is refused in the words darpan reads as "read the whole window" (that read takes a fresh mark), with
+     * HotWax's reason. basisUnusable false, or said by the take of a whole-window read, is a failed ask: the read fails.
+     */
+    @Test
+    void anUnusableBasisSnapshotIsARefusalAndAnyOtherFailureFailsTheRead() {
+        Closure<Map> unusable = hotwax([], [(NsSuiteQlOrderSupport.HOTWAX_CHANGED_ORDER_IDS_SERVICE)  :
+                                                    [ok: false, basisUnusable: true, errors: ["snapshot SNAP_1 not found (pruned)"]],
+                                            (NsSuiteQlOrderSupport.HOTWAX_OPEN_ORDER_SNAPSHOT_SERVICE): [ok: false, basisUnusable: true, errors: ["x"]]])
+        IllegalArgumentException refused = assertThrows(IllegalArgumentException) {
+            NsSuiteQlOrderSupport.askHotWaxForChanges(NsSuiteQlOrderSupport.applyChangedSince(enrichedLinesSpec(), "2026-11-25"), CHANGED_SINCE,
+                    "SNAP_1", true, WINDOW_START, "GORJANA", unusable)
+        }
+        assertTrue(refused.message.startsWith(NsSuiteQlOrderSupport.CHANGED_READ_REFUSED + ": the last complete read's HotWax snapshot cannot be used") &&
+                refused.message.contains("snapshot SNAP_1 not found (pruned)"), refused.message)
+        assertTrue(darpan.audit.AuditRecentReadSupport.refused(refused), "darpan reads the whole window")
+
+        IllegalStateException usable = assertThrows(IllegalStateException) {
+            NsSuiteQlOrderSupport.askHotWaxForChanges(NsSuiteQlOrderSupport.applyChangedSince(enrichedLinesSpec(), "2026-11-25"), CHANGED_SINCE,
+                    "SNAP_1", true, WINDOW_START, "GORJANA",
+                    hotwax([], [(NsSuiteQlOrderSupport.HOTWAX_CHANGED_ORDER_IDS_SERVICE): [ok: false, basisUnusable: false, errors: ["HotWax 503"]]]))
+        }
+        assertTrue(usable.message.startsWith("HotWax changed orders read failed") && usable.message.contains("HotWax 503"), usable.message)
+        assertFalse(darpan.audit.AuditRecentReadSupport.refused(usable))
+
+        IllegalStateException take = assertThrows(IllegalStateException) {
+            NsSuiteQlOrderSupport.askHotWaxForChanges(enrichedLinesSpec(), null, null, true, WINDOW_START, "GORJANA", unusable)
+        }
+        assertTrue(take.message.startsWith("HotWax open-order snapshot failed"), take.message)
+        assertFalse(darpan.audit.AuditRecentReadSupport.refused(take), "a whole-window read has no basis to give up on")
+    }
 }

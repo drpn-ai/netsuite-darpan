@@ -124,8 +124,10 @@
                     (HotWax open-order snapshot ids) of the basis read(s), the last complete read of each check. HotWax names the
                     orders that closed or whose line status moved between those snapshots and today's
                     (reconciliation.HotWaxOmsExtractionServices.read#HotWaxOmsChangedOrderIds, sent changedSince too, so an
-                    order imported late and dated before it is named), and they are read again. Absent on such a read: refused
-                    ("Not read by what changed"), and the audit reads the whole window. Ignored for any other query.</description>
+                    order imported late and dated before it is named), and they are read again. Absent on such a read, or a basis
+                    HotWax cannot use (basisUnusable: a snapshot pruned, of another connection or too narrow): refused ("Not read
+                    by what changed"), and the audit reads the whole window, which takes a fresh mark. Ignored for any other
+                    query.</description>
             </parameter>
             <parameter name="takeChangeMark" type="Boolean" default-value="false">
                 <description>DAR-BE-455. For a query with omsChangedStatusIds, on an audit window's main read: take (or reuse) today's
