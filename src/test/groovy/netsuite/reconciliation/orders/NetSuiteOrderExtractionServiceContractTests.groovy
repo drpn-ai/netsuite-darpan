@@ -103,6 +103,12 @@ class NetSuiteOrderExtractionServiceContractTests {
         assertTrue(KeepPlanSupport.sparkKeepsSide(connector, definition))
         assertTrue(declared.contains("companyUserGroupId"),
                 "without it a scheduled run resolves config against the wrong tenant; declares ${declared}")
+        // DAR-BE-455: darpan sends the change-mark parameters only to an extract that declares them, and keeps changeMark
+        // only from one that answers it.
+        ["takeChangeMark", "changeMarkFromDate", "changeMarkSince"].each {
+            assertTrue(declared.contains(it), "darpan sends ${it} only when declared; declares ${declared}")
+        }
+        assertTrue(definition.getOutParameterNames().contains("changeMark"), "darpan keeps changeMark only when answered")
     }
 
     @Test

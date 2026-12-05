@@ -111,12 +111,32 @@
                 <description>DAR-BE-320. An audit's daily read, instead of the whole window: the window's records (the query's
                     dateColumn in [windowStart, windowEnd), as a run reads) that could have moved since this instant's day, whole
                     orders: the header or any line changed (lastmodifieddate, linelastmodifieddate), dated from that day on, an
-                    order with a keyed line in one of the query's liveLineStates, or an order HotWax wrote one of the query's
-                    omsChangedStatusIds item statuses for since then (asked of HotWax first, at most 1000). Only a RECORDS or
-                    SALES_LINES query over transaction with nothing read off other transactions can be read so; one asking
-                    HotWax for item statuses only with omsChangedStatusIds; one counting HotWax shipments never. Any other, a
-                    read by key, or windowFieldName darpanStamp is refused before any request, and the audit then reads that
-                    check's whole window. A caller checks this parameter is declared before sending it.</description>
+                    order with a keyed line in one of the query's liveLineStates, or, for a query with omsChangedStatusIds, an
+                    order HotWax's open-order snapshots say changed since the basis read (changeMarkSince; asked of HotWax first,
+                    at most 1000). Only a RECORDS or SALES_LINES query over transaction with nothing read off other transactions
+                    can be read so; one asking HotWax for item statuses only with omsChangedStatusIds and changeMarkSince; one
+                    counting HotWax shipments never. Any other, a read by key, or windowFieldName darpanStamp is refused before
+                    any request, and the audit then reads that check's whole window. A caller checks this parameter is declared
+                    before sending it.</description>
+            </parameter>
+            <parameter name="changeMarkSince">
+                <description>DAR-BE-455. With changedSince, for a query with omsChangedStatusIds: the comma-separated change marks
+                    (HotWax open-order snapshot ids) of the basis read(s), the last complete read of each check. HotWax names the
+                    orders that closed or whose line status moved between those snapshots and today's
+                    (reconciliation.HotWaxOmsExtractionServices.read#HotWaxOmsChangedOrderIds), and they are read again. Absent
+                    on such a read: refused ("Not read by what changed"), and the audit reads the whole window. Ignored for any
+                    other query.</description>
+            </parameter>
+            <parameter name="takeChangeMark" type="Boolean" default-value="false">
+                <description>DAR-BE-455. For a query with omsChangedStatusIds, on an audit window's main read: take (or reuse) today's
+                    HotWax open-order snapshot for the window and answer its id as changeMark, the basis of the next morning's
+                    read by change. A read by change takes it with its changed-orders ask; a whole-window read asks
+                    reconciliation.HotWaxOmsExtractionServices.take#HotWaxOmsOpenOrderSnapshot. A failed take fails the read.
+                    Ignored for any other query and for a read by key.</description>
+            </parameter>
+            <parameter name="changeMarkFromDate" type="Timestamp">
+                <description>DAR-BE-455. The audit window's first instant (its period start), the snapshot's fromDate. Required
+                    with takeChangeMark on a query with omsChangedStatusIds.</description>
             </parameter>
             <parameter name="lookupWithinWindow" type="Boolean" default-value="false">
                 <description>DAR-BE-156. A read by key that also keeps windowStart/windowEnd: an audit re-check of its older
@@ -151,6 +171,13 @@
                 <description>Optional expected total, which adds a progress percent alongside the count.</description>
             </parameter>
         </in-parameters>
+        <out-parameters>
+            <parameter name="changeMark">
+                <description>DAR-BE-455. With takeChangeMark, for a query with omsChangedStatusIds, on a read that finished: today's
+                    HotWax open-order snapshot id, which darpan keeps on the execution and sends back as changeMarkSince the
+                    next morning. Null otherwise.</description>
+            </parameter>
+        </out-parameters>
     </service>
 
     <service verb="project" noun="NetSuiteKeptRecords" allow-remote="false" authenticate="true">
