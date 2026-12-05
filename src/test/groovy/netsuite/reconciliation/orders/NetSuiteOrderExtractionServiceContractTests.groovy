@@ -619,10 +619,12 @@ class NetSuiteOrderExtractionServiceContractTests {
     }
 
     /**
-     * DAR-BE-320. An audit's read by change of a HotWax-enriched lines query (gorjana R10/R11/R12): with no
-     * omsChangedStatusIds it is refused in the words darpan reads as "read the whole window"; with them HotWax is asked for
-     * the orders it changed before NetSuite is, and a failed ask fails the read (not a refusal: a whole-window read after it
-     * would ask the same failing HotWax for every order of the month). Neither sends NetSuite a request.
+     * DAR-BE-320 / DAR-BE-455. An audit's read by change of a HotWax-enriched lines query (gorjana R10/R11/R12): with no
+     * omsChangedStatusIds, or with them and no basis open-order snapshot (changeMarkSince), it is refused in the words darpan
+     * reads as "read the whole window"; with a mark HotWax is asked for the orders that changed before NetSuite is, and a
+     * failed ask fails the read (not a refusal: a whole-window read after it would ask the same failing HotWax for every order
+     * of the month). A whole-window read that takes a mark asks HotWax for today's snapshot first, and fails the same way.
+     * None sends NetSuite a request, and none answers a changeMark.
      */
     @Test
     void aReadByChangeAsksHotwaxFirstAndNeitherARefusalNorAFailedAskReadsNetsuite() {
@@ -640,16 +642,18 @@ class NetSuiteOrderExtractionServiceContractTests {
         resetPeak()
         int[] requests = [0]
         NsSuiteQlPageRetry.requestForTests = { String query -> requests[0]++; suiteQlPage([], false) } as Closure<HttpResponse<String>>
-        Closure<Map> readByChange = { ->
+        Closure<Map> read = { Map<String, Object> extra ->
             (Map) ec.service.sync().name("reconciliation.NetSuiteOrderExtractionServices.extract#NetSuiteOrders")
                     .parameters([nsSuiteQlSourceQueryId: "${t}_Q".toString(), companyUserGroupId: t, windowStart: "2026-11-01",
-                                 windowEnd: "2026-11-26", changedSince: java.sql.Timestamp.valueOf("2026-11-25 00:00:00")])
+                                 windowEnd: "2026-11-26"] + extra)
                     .disableAuthz().call()
         }
+        Map<String, Object> byChange = [changedSince: java.sql.Timestamp.valueOf("2026-11-25 00:00:00")] as Map<String, Object>
+        Map<String, Object> takingMark = [takeChangeMark: true, changeMarkFromDate: java.sql.Timestamp.valueOf("2026-11-01 00:00:00")] as Map<String, Object>
         // an earlier test's message error would stop the service from running at all
         ec.message.clearErrors()
         try {
-            Map refused = readByChange()
+            Map refused = read(byChange)
             assertTrue(((List) refused.errors)?.any { it.toString().startsWith("Not read by what changed") && it.toString().contains("omsChangedStatusIds") },
                     "${refused.errors}")
             ec.message.clearErrors()
@@ -661,10 +665,24 @@ class NetSuiteOrderExtractionServiceContractTests {
             } finally {
                 ec.artifactExecution.enableAuthz()
             }
-            Map failed = readByChange()
+            Map noMark = read(byChange + takingMark)
+            assertTrue(((List) noMark.errors)?.any { it.toString().startsWith("Not read by what changed") && it.toString().contains("changeMarkSince") },
+                    "no basis snapshot: refused, so darpan reads the whole window: ${noMark.errors}")
+            assertNull(noMark.changeMark)
+            ec.message.clearErrors()
+
+            Map failed = read(byChange + takingMark + [changeMarkSince: "NS_BE320_SNAP"])
             List errors = (List) failed.errors
             assertTrue(errors?.any { it.toString().contains("HotWax changed orders read failed") }, "${errors}")
             assertTrue(errors.every { !it.toString().startsWith("Not read by what changed") }, "a failed ask is no refusal: ${errors}")
+            assertNull(failed.changeMark)
+            ec.message.clearErrors()
+
+            Map wholeWindow = read(takingMark)
+            List wholeErrors = (List) wholeWindow.errors
+            assertTrue(wholeErrors?.any { it.toString().contains("HotWax open-order snapshot failed") }, "${wholeErrors}")
+            assertTrue(wholeErrors.every { !it.toString().startsWith("Not read by what changed") }, "a failed take is no refusal: ${wholeErrors}")
+            assertNull(wholeWindow.changeMark)
             assertEquals(0, requests[0], "NetSuite was never asked")
         } finally {
             ec.message.clearErrors()

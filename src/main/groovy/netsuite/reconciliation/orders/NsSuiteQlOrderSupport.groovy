@@ -592,8 +592,9 @@ class NsSuiteQlOrderSupport {
         }
 
         // DAR-BE-320. What may move a record of an audit's read by change while no NetSuite stamp does: the HotWax item
-        // statuses whose timeline rows bring an order back (omsChangedStatusIds), and the NetSuite line states read every
-        // morning because their HotWax side can move with no change signal at all (liveLineStates; a facility move).
+        // statuses read off HotWax (omsChangedStatusIds; set, the read by change also reads the orders HotWax's open-order
+        // snapshots say changed, DAR-BE-455), and the NetSuite line states read every morning because their HotWax side can
+        // move with no change signal at all (liveLineStates; a facility move).
         List<String> omsChangedStatusIds = query.containsKey("omsChangedStatusIds") ? csvList(query.get("omsChangedStatusIds")) : []
         if (omsChangedStatusIds) {
             if (!omsStatusLineKeyField) {
@@ -1557,8 +1558,8 @@ class NsSuiteQlOrderSupport {
      * DAR-BE-320. The extract's changedSince, an audit's daily read: instead of every record of the window, the window's
      * records (its dateColumn in [windowStart, windowEnd), as a run reads) that could have moved since changedSince's day
      * (changedFromClause): the header or a line changed, the record is dated from that day on, an order with a line in a
-     * liveLineStates state, or an order HotWax wrote one of omsChangedStatusIds for since (changedOrderIds, which the
-     * extract asks HotWax first). Refused, before any request, with lookupKeys or windowFieldName darpanStamp, and for a query
+     * liveLineStates state, or, with omsChangedStatusIds, an order HotWax's open-order snapshots say changed since the
+     * basis read (changedOrderIds, which the extract asks HotWax first: askHotWaxForChanges). Refused, before any request, with lookupKeys or windowFieldName darpanStamp, and for a query
      * whose records can move while nothing here says so (changedReadProblem). The caller then reads the whole window.
      * Absent: the spec is returned untouched.
      */
@@ -1586,8 +1587,9 @@ class NsSuiteQlOrderSupport {
     static final int MAX_CHANGED_ORDER_IDS = MAX_LOOKUP_KEYS
 
     /**
-     * DAR-BE-320. The HotWax orders whose omsChangedStatusIds rows were written since the read's changedSince: each is read
-     * again whatever NetSuite's stamps say (a line HotWax cancels moves no NetSuite stamp). At most MAX_CHANGED_ORDER_IDS,
+     * DAR-BE-320. The HotWax orders that changed since the basis read (DAR-BE-455: closed, or a line's status moved, between
+     * its open-order snapshot and today's): each is read again whatever NetSuite's stamps say (a line HotWax cancels moves no
+     * NetSuite stamp). At most MAX_CHANGED_ORDER_IDS,
      * each of identifier characters (they reach SuiteQL by interpolation); more is refused, and the audit reads the whole
      * window that morning.
      */
@@ -1604,10 +1606,73 @@ class NsSuiteQlOrderSupport {
         return spec
     }
 
+    /** DAR-BE-455. The HotWax service naming the orders that changed since the basis read's open-order snapshots. */
+    static final String HOTWAX_CHANGED_ORDER_IDS_SERVICE = "reconciliation.HotWaxOmsExtractionServices.read#HotWaxOmsChangedOrderIds"
+
+    /** DAR-BE-455. The HotWax service that takes (or reuses) today's open-order snapshot for a window, for a read that only takes one. */
+    static final String HOTWAX_OPEN_ORDER_SNAPSHOT_SERVICE = "reconciliation.HotWaxOmsExtractionServices.take#HotWaxOmsOpenOrderSnapshot"
+
+    /**
+     * DAR-BE-455. What a query with omsChangedStatusIds asks HotWax, before the query is built. Its orders' HotWax item
+     * statuses can move while no NetSuite stamp does (a line HotWax cancels), so:
+     * - a read by change (applyChangedSince set changedFrom) asks HOTWAX_CHANGED_ORDER_IDS_SERVICE which orders changed since
+     *   the basis read's open-order snapshots (changeMarkSince, the change marks darpan kept from the last complete read)
+     *   and reads them again (applyChangedOrderIds: its cap and id checks). No changeMarkSince: refused (CHANGED_READ_REFUSED),
+     *   and darpan reads the whole window. With takeChangeMark the same call takes today's snapshot and answers its mark.
+     * - a whole-window read (no read by change, no read by key) with takeChangeMark takes today's snapshot
+     *   (HOTWAX_OPEN_ORDER_SNAPSHOT_SERVICE, fromDate = changeMarkFromDate) and answers its mark, the basis of tomorrow's read.
+     * A failed HotWax ask fails the read, never a refusal: a whole-window read after it would ask the same failing HotWax for
+     * every order of the month. callHotWax(serviceName, parameters) runs a service and answers its result map (its errors
+     * included). Answers [changeMark: the mark to answer or null, hotwaxChangedOrders: [count, calls] on a read by change or null].
+     */
+    static Map<String, Object> askHotWaxForChanges(Map<String, Object> spec, Object changeMarkSince, Object takeChangeMark,
+                                                   Object changeMarkFromDate, Object companyUserGroupId, Closure<Map> callHotWax) {
+        Map<String, Object> answer = [changeMark: null, hotwaxChangedOrders: null] as Map<String, Object>
+        if (!spec.get("omsChangedStatusIds")) return answer
+        boolean taking = takeChangeMark == true
+        if (taking && changeMarkFromDate == null) {
+            throw new IllegalArgumentException("takeChangeMark needs changeMarkFromDate, the audit window's first instant")
+        }
+        String query = (String) spec.get("nsSuiteQlSourceQueryId")
+        if (spec.get("changedFrom")) {
+            List<String> marks = (changeMarkSince?.toString()?.split(",")?.toList() ?: []).collect { text(it) }.findAll { it }.unique() as List<String>
+            if (!marks) {
+                throw new IllegalArgumentException(("${CHANGED_READ_REFUSED}: NetSuite query ${query} asks HotWax which orders changed, " +
+                        "and the last complete read left no HotWax open-order snapshot to compare with (changeMarkSince)").toString())
+            }
+            Map<String, Object> parameters = [omsRestSourceConfigId: spec.get("omsStatusConfigId"), changeMarkSince: marks.join(","),
+                                              companyUserGroupId   : companyUserGroupId] as Map<String, Object>
+            if (taking) parameters.putAll([takeChangeMark: true, changeMarkFromDate: changeMarkFromDate])
+            Map result = askHotWax(callHotWax, HOTWAX_CHANGED_ORDER_IDS_SERVICE, parameters, "HotWax changed orders read failed")
+            Collection<String> orderIds = (Collection<String>) (result.get("orderIds") ?: [])
+            applyChangedOrderIds(spec, orderIds)
+            answer.put("changeMark", taking ? text(result.get("changeMark")) : null)
+            answer.put("hotwaxChangedOrders", [count: orderIds.size(), calls: result.get("calls")] as Map<String, Object>)
+        } else if (taking && !spec.get("lookupKeys")) {
+            Map result = askHotWax(callHotWax, HOTWAX_OPEN_ORDER_SNAPSHOT_SERVICE,
+                    [omsRestSourceConfigId: spec.get("omsStatusConfigId"), fromDate: changeMarkFromDate,
+                     companyUserGroupId   : companyUserGroupId] as Map<String, Object>, "HotWax open-order snapshot failed")
+            answer.put("changeMark", text(result.get("changeMark")))
+        }
+        return answer
+    }
+
+    /** DAR-BE-455. One HotWax ask; anything but an ok answer (an error, a throw) is an IllegalStateException naming why. */
+    private static Map askHotWax(Closure<Map> callHotWax, String serviceName, Map<String, Object> parameters, String failure) {
+        Map result
+        try {
+            result = callHotWax.call(serviceName, parameters)
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("${failure}: ${e.message ?: e.toString()}".toString(), e)
+        }
+        if (!(result?.get("ok"))) throw new IllegalStateException("${failure}: ${result?.get('errors') ?: []}".toString())
+        return result
+    }
+
     /**
      * DAR-BE-320. Why a query cannot be read by what changed, or null. Its records must come from transaction lines with no
      * value read off other transactions (keptCopyProblem's own tests: those move while neither stamp does), and a value read
-     * off HotWax must be covered: item statuses by omsChangedStatusIds (their timeline brings the order back); shipments
+     * off HotWax must be covered: item statuses by omsChangedStatusIds (HotWax's open-order snapshots bring a changed order back); shipments
      * (omsShipGroupsField) have no change signal, so such a query is never read so.
      */
     private static String changedReadProblem(Map<String, Object> spec) {
@@ -1622,7 +1687,7 @@ class NsSuiteQlOrderSupport {
         }
         if (spec.get("omsStatusConfigId") && !spec.get("omsChangedStatusIds")) {
             return ("NetSuite query ${query} asks HotWax for each record's status (omsStatusConfigId), which changes there while no NetSuite stamp " +
-                    "moves; set omsChangedStatusIds to the HotWax item statuses that bring an order back").toString()
+                    "moves; set omsChangedStatusIds so the orders HotWax changed are read as well").toString()
         }
         if (spec.get("omsChangedStatusIds")) {
             Map field = ((List<Map<String, Object>>) spec.get("fields")).find { it.get("recordFieldName") == spec.get("omsStatusKeyField") }

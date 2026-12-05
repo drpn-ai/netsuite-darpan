@@ -1921,4 +1921,139 @@ class NsSuiteQlQueryTemplateTest {
         assertEquals(["ITEM_CANCELLED", "ITEM_COMPLETED"], enrichedLinesSpec([omsChangedStatusIds: " item_cancelled, ITEM_COMPLETED ,"]).omsChangedStatusIds)
         assertEquals([], salesLinesSpec().liveLineStates, "absent: nothing is read every morning")
     }
+
+    /** DAR-BE-455. A stand-in for HotWax: records every ask and answers by service name (a Closure throws). */
+    private static Closure<Map> hotwax(List<List> asks, Map<String, Object> answers) {
+        return { String serviceName, Map parameters ->
+            asks << [serviceName, parameters]
+            Object answer = answers.get(serviceName)
+            if (answer instanceof Closure) return (Map) ((Closure) answer).call()
+            return (Map) answer
+        } as Closure<Map>
+    }
+
+    private static final java.sql.Timestamp WINDOW_START = java.sql.Timestamp.valueOf("2026-12-01 00:00:00")
+
+    /**
+     * DAR-BE-455. A read by change of a query with omsChangedStatusIds needs the basis read's open-order snapshots: without
+     * one it is refused in the words darpan reads as "read the whole window", before HotWax is asked anything.
+     */
+    @Test
+    void aReadByChangeWithNoChangeMarkIsRefusedBeforeHotwaxIsAsked() {
+        List<List> asks = []
+        [null, "", " , "].each { Object marks ->
+            IllegalArgumentException refused = assertThrows(IllegalArgumentException) {
+                NsSuiteQlOrderSupport.askHotWaxForChanges(NsSuiteQlOrderSupport.applyChangedSince(enrichedLinesSpec(), "2026-11-25"),
+                        marks, true, WINDOW_START, "GORJANA", hotwax(asks, [:]))
+            }
+            assertTrue(refused.message.startsWith(NsSuiteQlOrderSupport.CHANGED_READ_REFUSED + ": ") &&
+                    refused.message.contains("changeMarkSince"), refused.message)
+            assertTrue(darpan.audit.AuditRecentReadSupport.refused(refused), "darpan reads it as a refusal")
+        }
+        assertEquals([], asks, "HotWax was never asked")
+    }
+
+    /**
+     * DAR-BE-455. With marks, the changed-orders ask carries them (unique, comma-joined) with the query's OMS config and the
+     * query row's tenant; the orders it names are read again; with takeChangeMark the ask takes today's snapshot too and its
+     * mark is answered. No statusIds are sent: HotWax's snapshots say what changed.
+     */
+    @Test
+    void aReadByChangePassesTheMarksAndReadsTheOrdersHotwaxNames() {
+        List<List> asks = []
+        Map<String, Object> s = NsSuiteQlOrderSupport.applyChangedSince(enrichedLinesSpec(), "2026-11-25")
+        Map answer = NsSuiteQlOrderSupport.askHotWaxForChanges(s, " SNAP_1, SNAP_2 ,SNAP_1", true, WINDOW_START, "GORJANA",
+                hotwax(asks, [(NsSuiteQlOrderSupport.HOTWAX_CHANGED_ORDER_IDS_SERVICE):
+                                      [ok: true, orderIds: ["M1214814", "M1231905"], changeMark: "SNAP_3", calls: 4]]))
+        assertEquals(1, asks.size())
+        assertEquals(NsSuiteQlOrderSupport.HOTWAX_CHANGED_ORDER_IDS_SERVICE, asks[0][0])
+        assertEquals([omsRestSourceConfigId: "HOTWAX_OMS_REST:gorjana_oms", changeMarkSince: "SNAP_1,SNAP_2", companyUserGroupId: "GORJANA",
+                      takeChangeMark: true, changeMarkFromDate: WINDOW_START], asks[0][1])
+        assertEquals(["M1214814", "M1231905"], s.changedOrderIds)
+        assertEquals("SNAP_3", answer.changeMark)
+        assertEquals([count: 2, calls: 4], answer.hotwaxChangedOrders)
+
+        // no takeChangeMark: nothing is taken, and a mark HotWax answers anyway is not passed on
+        asks.clear()
+        Map noTake = NsSuiteQlOrderSupport.askHotWaxForChanges(NsSuiteQlOrderSupport.applyChangedSince(enrichedLinesSpec(), "2026-11-25"),
+                "SNAP_1", false, null, "GORJANA",
+                hotwax(asks, [(NsSuiteQlOrderSupport.HOTWAX_CHANGED_ORDER_IDS_SERVICE): [ok: true, orderIds: [], changeMark: "SNAP_3", calls: 1]]))
+        assertEquals([omsRestSourceConfigId: "HOTWAX_OMS_REST:gorjana_oms", changeMarkSince: "SNAP_1", companyUserGroupId: "GORJANA"], asks[0][1])
+        assertNull(noTake.changeMark)
+        assertEquals([count: 0, calls: 1], noTake.hotwaxChangedOrders)
+
+        // the cap and the id checks still stand on what HotWax names: a refusal, so the window is read whole
+        List<String> many = (1..1001).collect { "M${it}".toString() }
+        IllegalArgumentException tooMany = assertThrows(IllegalArgumentException) {
+            NsSuiteQlOrderSupport.askHotWaxForChanges(NsSuiteQlOrderSupport.applyChangedSince(enrichedLinesSpec(), "2026-11-25"),
+                    "SNAP_1", true, WINDOW_START, "GORJANA",
+                    hotwax([], [(NsSuiteQlOrderSupport.HOTWAX_CHANGED_ORDER_IDS_SERVICE): [ok: true, orderIds: many, changeMark: "SNAP_3"]]))
+        }
+        assertTrue(tooMany.message.startsWith(NsSuiteQlOrderSupport.CHANGED_READ_REFUSED) && tooMany.message.contains("1001"), tooMany.message)
+        IllegalArgumentException quote = assertThrows(IllegalArgumentException) {
+            NsSuiteQlOrderSupport.askHotWaxForChanges(NsSuiteQlOrderSupport.applyChangedSince(enrichedLinesSpec(), "2026-11-25"),
+                    "SNAP_1", false, null, "GORJANA",
+                    hotwax([], [(NsSuiteQlOrderSupport.HOTWAX_CHANGED_ORDER_IDS_SERVICE): [ok: true, orderIds: ["M1' OR '1'='1"]]]))
+        }
+        assertTrue(quote.message.startsWith(NsSuiteQlOrderSupport.CHANGED_READ_REFUSED), quote.message)
+    }
+
+    /**
+     * DAR-BE-455. A whole-window read with takeChangeMark takes today's open-order snapshot (fromDate = the window's start)
+     * and answers its mark; it sends no changeMarkSince and reads no changed orders. Without takeChangeMark, for a read by
+     * key, or for a query with no omsChangedStatusIds, HotWax is not asked.
+     */
+    @Test
+    void aWholeWindowReadTakesASnapshotOnlyWhenAsked() {
+        List<List> asks = []
+        Map<String, Object> s = enrichedLinesSpec()
+        Map answer = NsSuiteQlOrderSupport.askHotWaxForChanges(s, null, true, WINDOW_START, "GORJANA",
+                hotwax(asks, [(NsSuiteQlOrderSupport.HOTWAX_OPEN_ORDER_SNAPSHOT_SERVICE): [ok: true, changeMark: "SNAP_9"]]))
+        assertEquals([[NsSuiteQlOrderSupport.HOTWAX_OPEN_ORDER_SNAPSHOT_SERVICE,
+                       [omsRestSourceConfigId: "HOTWAX_OMS_REST:gorjana_oms", fromDate: WINDOW_START, companyUserGroupId: "GORJANA"]]], asks)
+        assertEquals("SNAP_9", answer.changeMark)
+        assertNull(answer.hotwaxChangedOrders)
+        assertNull(s.changedOrderIds, "a whole-window read names no changed orders")
+
+        asks.clear()
+        assertNull(NsSuiteQlOrderSupport.askHotWaxForChanges(enrichedLinesSpec(), "SNAP_1", false, null, "GORJANA", hotwax(asks, [:])).changeMark)
+        Map<String, Object> byKey = enrichedLinesSpec() + [lookupKeys: ["M1"]]
+        assertNull(NsSuiteQlOrderSupport.askHotWaxForChanges(byKey, null, true, WINDOW_START, "GORJANA", hotwax(asks, [:])).changeMark)
+        Map<String, Object> plain = NsSuiteQlOrderSupport.applyChangedSince(enrichedLinesSpec([omsStatusConfigId: null, omsStatusKeyField: null,
+                omsStatusLineKeyField: null, omsChangedStatusIds: null]), "2026-11-25")
+        assertNull(NsSuiteQlOrderSupport.askHotWaxForChanges(plain, null, true, WINDOW_START, "GORJANA", hotwax(asks, [:])).changeMark,
+                "a query with no omsChangedStatusIds is read by change with no mark at all")
+        assertEquals([], asks, "HotWax was never asked")
+
+        IllegalArgumentException noFrom = assertThrows(IllegalArgumentException) {
+            NsSuiteQlOrderSupport.askHotWaxForChanges(enrichedLinesSpec(), null, true, null, "GORJANA", hotwax(asks, [:]))
+        }
+        assertTrue(noFrom.message.contains("changeMarkFromDate"), noFrom.message)
+        assertFalse(darpan.audit.AuditRecentReadSupport.refused(noFrom), "a caller's mistake is no refusal")
+    }
+
+    /**
+     * DAR-BE-455. A failed HotWax ask (not ok, or a throw such as a missing service) fails the read, never a refusal: a
+     * whole-window read after it would ask the same failing HotWax for every order of the month.
+     */
+    @Test
+    void aFailedHotwaxAskFailsTheReadAndIsNoRefusal() {
+        Closure<Map> failing = hotwax([], [(NsSuiteQlOrderSupport.HOTWAX_CHANGED_ORDER_IDS_SERVICE)  : [ok: false, errors: ["page 3 echo mismatch"]],
+                                           (NsSuiteQlOrderSupport.HOTWAX_OPEN_ORDER_SNAPSHOT_SERVICE): { -> throw new RuntimeException("no such service") }])
+        IllegalStateException changed = assertThrows(IllegalStateException) {
+            NsSuiteQlOrderSupport.askHotWaxForChanges(NsSuiteQlOrderSupport.applyChangedSince(enrichedLinesSpec(), "2026-11-25"),
+                    "SNAP_1", true, WINDOW_START, "GORJANA", failing)
+        }
+        assertTrue(changed.message.startsWith("HotWax changed orders read failed") && changed.message.contains("page 3 echo mismatch"), changed.message)
+        assertFalse(darpan.audit.AuditRecentReadSupport.refused(changed))
+        IllegalStateException snapshot = assertThrows(IllegalStateException) {
+            NsSuiteQlOrderSupport.askHotWaxForChanges(enrichedLinesSpec(), null, true, WINDOW_START, "GORJANA", failing)
+        }
+        assertTrue(snapshot.message.startsWith("HotWax open-order snapshot failed") && snapshot.message.contains("no such service"), snapshot.message)
+        assertFalse(darpan.audit.AuditRecentReadSupport.refused(snapshot))
+        IllegalStateException nothing = assertThrows(IllegalStateException) {
+            NsSuiteQlOrderSupport.askHotWaxForChanges(enrichedLinesSpec(), null, true, WINDOW_START, "GORJANA", hotwax([], [:]))
+        }
+        assertTrue(nothing.message.startsWith("HotWax open-order snapshot failed"), nothing.message)
+    }
 }

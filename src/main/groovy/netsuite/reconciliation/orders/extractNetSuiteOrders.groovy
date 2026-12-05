@@ -28,6 +28,8 @@ warnings = []
 errors = []
 requestMetadata = [:]
 dataAvailable = false
+// DAR-BE-455: today's HotWax open-order snapshot, answered only by a read that finished (takeChangeMark)
+changeMark = null
 recordCount = 0
 
 if (!queryIdValue) {
@@ -102,7 +104,7 @@ List<Map<String, Object>> queryFieldRows = ec.entity.find("darpan.reconciliation
                     sourceColumnAlias: it.sourceColumnAlias, sequenceNum: it.sequenceNum] as Map<String, Object> }
 
 String fromDate, thruDate, suiteQlUrl, asOfDateValue
-// DAR-BE-320: what an audit's read by change asked HotWax (count, calls, statusIds); null on every other read
+// DAR-BE-320: what an audit's read by change asked HotWax (count, calls); null on every other read
 Map hotwaxChangedOrders = null
 boolean unwindowed = queryRow.queryTemplate?.toString()?.trim()?.toUpperCase() == NsSuiteQlOrderSupport.TEMPLATE_ACTIVE_ITEMS
 Map<String, Object> querySpec
@@ -176,24 +178,22 @@ try {
     // DAR-BE-320. An audit's read of the window's records that changed since its recent read started; refused here, before
     // any request, for a query whose records can change while neither NetSuite stamp moves.
     NsSuiteQlOrderSupport.applyChangedSince(querySpec, changedSince)
-    // DAR-BE-320. A read by change of a query enriched with HotWax item statuses also reads the orders HotWax wrote one of
-    // omsChangedStatusIds for since then (a cancel moves no NetSuite stamp), asked of HotWax before the query is built,
-    // under the query row's own tenant like the status read. A failed ask fails the read: never a read that left them out.
-    if (querySpec.changedFrom && querySpec.omsChangedStatusIds) {
-        Map changedIds = ec.service.sync().name("reconciliation.HotWaxOmsExtractionServices.read#HotWaxOmsChangedOrderIds")
-                .parameters([omsRestSourceConfigId: querySpec.omsStatusConfigId, changedSince: changedSince,
-                             statusIds: querySpec.omsChangedStatusIds, companyUserGroupId: queryRow.companyUserGroupId])
-                .disableAuthz().call()
-        if (!(changedIds?.ok)) {
-            throw new IllegalStateException("HotWax changed orders read failed: ${(changedIds?.errors ?: ec.message.errors) as List}")
-        }
-        NsSuiteQlOrderSupport.applyChangedOrderIds(querySpec, (Collection<String>) changedIds.orderIds)
-        hotwaxChangedOrders = [count: ((Collection) changedIds.orderIds ?: []).size(), calls: changedIds.calls,
-                                               statusIds: querySpec.omsChangedStatusIds]
-    }
+    // DAR-BE-320 / DAR-BE-455. A query enriched with HotWax item statuses (omsChangedStatusIds) asks HotWax before the query
+    // is built, under the query row's own tenant like the status read: a read by change also reads the orders HotWax's
+    // open-order snapshots say changed since the basis read (changeMarkSince; none: refused, darpan reads the whole window),
+    // and with takeChangeMark the read answers today's snapshot as changeMark. A failed ask fails the read.
+    Map hotwaxAnswer = NsSuiteQlOrderSupport.askHotWaxForChanges(querySpec, changeMarkSince, takeChangeMark, changeMarkFromDate,
+            queryRow.companyUserGroupId, { String serviceName, Map parameters ->
+        Map result = ec.service.sync().name(serviceName).parameters(parameters).disableAuthz().call()
+        if (!(result?.errors) && ec.message.hasError()) result = ((result ?: [:]) as Map) + [errors: ec.message.errors]
+        return result
+    } as Closure<Map>)
+    changeMark = hotwaxAnswer.changeMark
+    hotwaxChangedOrders = (Map) hotwaxAnswer.hotwaxChangedOrders
     thruDate = NsSuiteQlOrderSupport.readThruDate(querySpec, thruDate)
 } catch (IllegalArgumentException | IllegalStateException e) {
     errors = [e.message]
+    changeMark = null
     return
 }
 
@@ -421,6 +421,7 @@ try {
     recordCount = 0
     fileLocation = null
     fileName = null
+    changeMark = null
 } finally {
     // The HTTP client is NsSuiteQlClient's one JVM-wide client (S41b F1), so nothing is closed here.
     if (workFile?.exists()) { try { workFile.delete() } catch (Exception ignored) { } }
