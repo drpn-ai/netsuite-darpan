@@ -675,6 +675,9 @@ class NetSuiteOrderExtractionServiceContractTests {
             List errors = (List) failed.errors
             assertTrue(errors?.any { it.toString().contains("HotWax changed orders read failed") }, "${errors}")
             assertTrue(errors.every { !it.toString().startsWith("Not read by what changed") }, "a failed ask is no refusal: ${errors}")
+            // DAR-BE-455 review: the read's own changedSince reaches HotWax (a HotWax that requires it would name it here)
+            assertTrue(errors.every { !it.toString().contains("Changed Since") && !it.toString().contains("changedSince") },
+                    "changedSince is sent to HotWax: ${errors}")
             assertNull(failed.changeMark)
             ec.message.clearErrors()
 

@@ -181,11 +181,17 @@ try {
     // DAR-BE-320 / DAR-BE-455. A query enriched with HotWax item statuses (omsChangedStatusIds) asks HotWax before the query
     // is built, under the query row's own tenant like the status read: a read by change also reads the orders HotWax's
     // open-order snapshots say changed since the basis read (changeMarkSince; none: refused, darpan reads the whole window),
-    // and with takeChangeMark the read answers today's snapshot as changeMark. A failed ask fails the read.
-    Map hotwaxAnswer = NsSuiteQlOrderSupport.askHotWaxForChanges(querySpec, changeMarkSince, takeChangeMark, changeMarkFromDate,
+    // and with takeChangeMark the read answers today's snapshot as changeMark. A failed ask fails the read. HotWax's message errors move into its answer, so this read's errors say what happened
+    // (the extract would not have run with an error already on the message facade).
+    Map hotwaxAnswer = NsSuiteQlOrderSupport.askHotWaxForChanges(querySpec, changedSince, changeMarkSince, takeChangeMark, changeMarkFromDate,
             queryRow.companyUserGroupId, { String serviceName, Map parameters ->
         Map result = ec.service.sync().name(serviceName).parameters(parameters).disableAuthz().call()
-        if (!(result?.errors) && ec.message.hasError()) result = ((result ?: [:]) as Map) + [errors: ec.message.errors]
+        if (ec.message.hasError()) {
+            // a parameter HotWax refuses is a validation error, not an error: both say why
+            List messages = new ArrayList(ec.message.errors ?: []) + (ec.message.validationErrors ?: []).collect { it.toStringPretty() }
+            if (!(result?.errors)) result = ((result ?: [:]) as Map) + [errors: messages]
+            ec.message.clearErrors()
+        }
         return result
     } as Closure<Map>)
     changeMark = hotwaxAnswer.changeMark

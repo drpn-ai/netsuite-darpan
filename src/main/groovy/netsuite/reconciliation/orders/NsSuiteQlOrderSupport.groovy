@@ -1559,8 +1559,9 @@ class NsSuiteQlOrderSupport {
      * records (its dateColumn in [windowStart, windowEnd), as a run reads) that could have moved since changedSince's day
      * (changedFromClause): the header or a line changed, the record is dated from that day on, an order with a line in a
      * liveLineStates state, or, with omsChangedStatusIds, an order HotWax's open-order snapshots say changed since the
-     * basis read (changedOrderIds, which the extract asks HotWax first: askHotWaxForChanges). Refused, before any request, with lookupKeys or windowFieldName darpanStamp, and for a query
-     * whose records can move while nothing here says so (changedReadProblem). The caller then reads the whole window.
+     * basis read (changedOrderIds, which the extract asks HotWax first: askHotWaxForChanges). Refused, before any request,
+     * with lookupKeys or windowFieldName darpanStamp, and for a query whose records can move while nothing here says so
+     * (changedReadProblem). The caller then reads the whole window.
      * Absent: the spec is returned untouched.
      */
     static Map<String, Object> applyChangedSince(Map<String, Object> spec, Object changedSince) {
@@ -1616,16 +1617,17 @@ class NsSuiteQlOrderSupport {
      * DAR-BE-455. What a query with omsChangedStatusIds asks HotWax, before the query is built. Its orders' HotWax item
      * statuses can move while no NetSuite stamp does (a line HotWax cancels), so:
      * - a read by change (applyChangedSince set changedFrom) asks HOTWAX_CHANGED_ORDER_IDS_SERVICE which orders changed since
-     *   the basis read's open-order snapshots (changeMarkSince, the change marks darpan kept from the last complete read)
-     *   and reads them again (applyChangedOrderIds: its cap and id checks). No changeMarkSince: refused (CHANGED_READ_REFUSED),
-     *   and darpan reads the whole window. With takeChangeMark the same call takes today's snapshot and answers its mark.
+     *   the basis read's open-order snapshots (changeMarkSince, the change marks darpan kept from the last complete read;
+     *   with the read's own changedSince, so HotWax also names an order imported late and dated before it) and reads them
+     *   again (applyChangedOrderIds: its cap and id checks). No changeMarkSince: refused (CHANGED_READ_REFUSED), and darpan
+     *   reads the whole window. With takeChangeMark the same call takes today's snapshot and answers its mark.
      * - a whole-window read (no read by change, no read by key) with takeChangeMark takes today's snapshot
      *   (HOTWAX_OPEN_ORDER_SNAPSHOT_SERVICE, fromDate = changeMarkFromDate) and answers its mark, the basis of tomorrow's read.
      * A failed HotWax ask fails the read, never a refusal: a whole-window read after it would ask the same failing HotWax for
      * every order of the month. callHotWax(serviceName, parameters) runs a service and answers its result map (its errors
      * included). Answers [changeMark: the mark to answer or null, hotwaxChangedOrders: [count, calls] on a read by change or null].
      */
-    static Map<String, Object> askHotWaxForChanges(Map<String, Object> spec, Object changeMarkSince, Object takeChangeMark,
+    static Map<String, Object> askHotWaxForChanges(Map<String, Object> spec, Object changedSince, Object changeMarkSince, Object takeChangeMark,
                                                    Object changeMarkFromDate, Object companyUserGroupId, Closure<Map> callHotWax) {
         Map<String, Object> answer = [changeMark: null, hotwaxChangedOrders: null] as Map<String, Object>
         if (!spec.get("omsChangedStatusIds")) return answer
@@ -1641,7 +1643,7 @@ class NsSuiteQlOrderSupport {
                         "and the last complete read left no HotWax open-order snapshot to compare with (changeMarkSince)").toString())
             }
             Map<String, Object> parameters = [omsRestSourceConfigId: spec.get("omsStatusConfigId"), changeMarkSince: marks.join(","),
-                                              companyUserGroupId   : companyUserGroupId] as Map<String, Object>
+                                              changedSince         : changedSince, companyUserGroupId: companyUserGroupId] as Map<String, Object>
             if (taking) parameters.putAll([takeChangeMark: true, changeMarkFromDate: changeMarkFromDate])
             Map result = askHotWax(callHotWax, HOTWAX_CHANGED_ORDER_IDS_SERVICE, parameters, "HotWax changed orders read failed")
             Collection<String> orderIds = (Collection<String>) (result.get("orderIds") ?: [])
