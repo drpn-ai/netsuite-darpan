@@ -1,5 +1,6 @@
 package netsuite.reconciliation.orders
 
+import darpan.facade.reconciliation.AutomationSourceOptionsSupport
 import darpan.facade.reconciliation.RunVerificationSupport
 import darpan.peak.NetSuiteReadGate
 import darpan.peak.PeakReadPolicy
@@ -62,6 +63,15 @@ class NetSuiteOrderExtractionServiceContractTests {
     @AfterAll
     void cleanup() {
         ReconciliationSmokeTestSupport.cleanupMoqui(ec)
+    }
+
+    @Test
+    void theRunBuilderOffersTheTemplateFieldsThisComponentsSeedDeclares() {
+        // DAR-BE-311: darpan keeps no copy; the row this component's seed sets reaches its reader through the entity
+        assertEquals(NsSuiteQlTemplateFieldsSyncTests.OFFERED_BEFORE_DAR_BE_311.SALES_LINES,
+                AutomationSourceOptionsSupport.suiteQlTemplateFields(ec, "SALES_LINES"))
+        assertEquals(["contradiction", "contradictionBrief"], AutomationSourceOptionsSupport.suiteQlTemplateFields(ec, "STATE_CONTRADICTION"))
+        assertEquals([], AutomationSourceOptionsSupport.suiteQlTemplateFields(ec, "RECORDS"))
     }
 
     @Test
