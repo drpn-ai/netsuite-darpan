@@ -25,6 +25,11 @@
     as run-builder pills for a query of that template; NsSuiteQlTemplateFieldsSyncTests keeps this equal to what the templates
     add. Before DAR-BE-311 darpan kept its own copy (AutomationSourceOptionsSupport.SUITEQL_TEMPLATE_FIELDS).
 
+  lifecycleVocabularyJson (DAR-BE-311): what darpan builds a NetSuite lifecycle from. columns: what every lifecycle record
+    shows, [record field, SuiteQL column], internalId (the record's key) first; netsuite-darpan checks each column where the
+    query is built. Before DAR-BE-311 darpan kept them in code (LifecycleSupport.COLUMNS); NsLifecycleVocabularySeedTests
+    pins them.
+
   servingProjectionServiceName: project#NetSuiteKeptRecords refuses every side, so a NetSuite run reads live (ruling P3b1-6):
     served parity is not proven on the real record shape. The row names no windowFieldName either; this keeps a copy from
     being served even if it is given one. See NetSuiteKeptCopyTests.
@@ -34,5 +39,6 @@
             servingProjectionServiceName="reconciliation.NetSuiteOrderExtractionServices.project#NetSuiteKeptRecords"
             datasetReadParametersJson='{"datasetRead":true}'
             keepLinesJson='[{"sequenceNum":0,"label":"orderLineId","kinds":{"nsUnkeyedLine":"FVT_TEXT"},"lines":[{"conditionSeqId":"01","conditionTypeId":"RCT_COMPARE","fieldName":"nsUnkeyedLine","operatorEnumId":"ENTCO_EQUALS","compareValue":"Y"}]}]'
-            queryTemplateFieldsJson='{"SALES_LINES":["orderLineId","lineId","lineState","lineLocation","itemType","quantityShipped","quantityBilled","quantityBackordered","lineClosed","itemName","lineAmount","nsUnkeyedLine"],"STATE_CONTRADICTION":["contradiction","contradictionBrief"]}'/>
+            queryTemplateFieldsJson='{"SALES_LINES":["orderLineId","lineId","lineState","lineLocation","itemType","quantityShipped","quantityBilled","quantityBackordered","lineClosed","itemName","lineAmount","nsUnkeyedLine"],"STATE_CONTRADICTION":["contradiction","contradictionBrief"]}'
+            lifecycleVocabularyJson='{"columns":[["internalId","id"],["order","tranid"],["date","TO_CHAR(trandate, &apos;YYYY-MM-DD&apos;) AS trandate"],["status","BUILTIN.DF(status) AS status"],["customer","BUILTIN.DF(entity) AS customer"],["total","foreigntotal"],["shippingMethod","BUILTIN.DF(shipmethod) AS shipmethod"],["reference","otherrefnum"],["itemsBackordered","LINE_ITEMS(quantitybackordered) AS backordered"],["customerDeposit","DEPOSIT_WHEN(SalesOrd, F, 0) AS deposit"]]}'/>
 </entity-facade-xml>

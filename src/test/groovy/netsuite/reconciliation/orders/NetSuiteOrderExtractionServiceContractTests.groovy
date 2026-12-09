@@ -2,6 +2,7 @@ package netsuite.reconciliation.orders
 
 import darpan.facade.reconciliation.AutomationSourceOptionsSupport
 import darpan.facade.reconciliation.RunVerificationSupport
+import darpan.reconciliation.flowchart.LifecycleVocabulary
 import darpan.peak.NetSuiteReadGate
 import darpan.peak.PeakReadPolicy
 import darpan.peak.ReadLimits
@@ -72,6 +73,12 @@ class NetSuiteOrderExtractionServiceContractTests {
                 AutomationSourceOptionsSupport.suiteQlTemplateFields(ec, "SALES_LINES"))
         assertEquals(["contradiction", "contradictionBrief"], AutomationSourceOptionsSupport.suiteQlTemplateFields(ec, "STATE_CONTRADICTION"))
         assertEquals([], AutomationSourceOptionsSupport.suiteQlTemplateFields(ec, "RECORDS"))
+    }
+
+    @Test
+    void aLifecycleIsBuiltFromTheVocabularyThisComponentsSeedDeclares() {
+        // DAR-BE-311: darpan keeps no copy; the row this component's seed sets reaches its reader through the entity
+        assertEquals(NsLifecycleVocabularySeedTests.COLUMNS_BEFORE_DAR_BE_311, LifecycleVocabulary.of(ec).columns)
     }
 
     @Test
