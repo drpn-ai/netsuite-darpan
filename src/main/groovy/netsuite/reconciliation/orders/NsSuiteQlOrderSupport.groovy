@@ -7,6 +7,7 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import groovy.transform.CompileStatic
 
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -1548,6 +1549,15 @@ class NsSuiteQlOrderSupport {
         }
         if (keys && !(spec.get("lookupWithinWindow") && fromDate && toDate)) return byKey
         String column = qualifier ? "${qualifier}.${dateColumn}" : dateColumn
+        // DAR-BE-431: a batch of orders whose linked documents changed, in the window, less those the change read itself holds
+        List<String> batch = (List<String>) spec.get("linkedBatchIds")
+        if (batch) {
+            String q = qualifier ? "${qualifier}." : ""
+            String ids = batch.join(", ")
+            return ("AND ${column} >= TO_DATE('${fromDate}', 'YYYY-MM-DD') AND ${column} < TO_DATE('${toDate}', 'YYYY-MM-DD') " +
+                    "AND ${q}id IN (${ids}) AND ${q}id NOT IN (SELECT x.id FROM transaction x WHERE x.id IN (${ids}) " +
+                    changedFromClause(spec, dateColumn, "x") + ") ").toString()
+        }
         // DAR-BE-320: an audit's read of the window's records that changed since changedFrom keeps the window
         String changed = spec.get("changedFrom") ? changedFromClause(spec, dateColumn, qualifier) : ""
         return (byKey + "AND ${column} >= TO_DATE('${fromDate}', 'YYYY-MM-DD') " +
@@ -1574,6 +1584,13 @@ class NsSuiteQlOrderSupport {
         }
         String problem = changedReadProblem(spec)
         if (problem) throw new IllegalArgumentException("${CHANGED_READ_REFUSED}: ${problem}".toString())
+        // DAR-BE-431 (Aditi 2026-12-09, choice (a)): the weekly backstop. A linked record deleted leaves no stamp of its own;
+        // its order's line stamp moved in every case measured, and once a week the query is read whole to prove it.
+        if (linkedChangeTypes(spec) && todayForWeeklyRead.call().dayOfWeek == WEEKLY_WHOLE_READ_DAY) {
+            throw new IllegalArgumentException(("${CHANGED_READ_REFUSED}: NetSuite query ${spec.get('nsSuiteQlSourceQueryId')} reads " +
+                    "other transactions, so on ${WEEKLY_WHOLE_READ_DAY.toString().toLowerCase().capitalize()}s its whole window is read: " +
+                    "the weekly check that no deleted linked record was missed").toString())
+        }
         spec.put("changedFrom", toSuiteQlDate(changedSince))
         return spec
     }
@@ -1586,6 +1603,27 @@ class NsSuiteQlOrderSupport {
 
     /** DAR-BE-320. Most HotWax orders an audit's read by change names (one IN list; SuiteQL refuses a longer one). */
     static final int MAX_CHANGED_ORDER_IDS = MAX_LOOKUP_KEYS
+
+    /**
+     * DAR-BE-431. Most batches of MAX_LOOKUP_KEYS orders whose linked documents changed that one read by change takes beside
+     * itself (20,000 orders; gorjana's BFCM peak was 9,074 with a fulfillment changed in 10 days). More is refused and darpan
+     * reads the whole window, today's read: a low cap costs speed, never a record.
+     */
+    static final int MAX_LINKED_CHANGED_BATCHES = 20
+
+    /**
+     * DAR-BE-431. The day a query with linked columns is read whole instead of by change: Thursday, NetSuite's quietest day
+     * (gorjana Nov 9-Dec 6, read-only 2026-12-09: 106,729 transactions created and 114,097 modified on Thursdays against
+     * 130,512-184,770 and 136,312-166,971 on the other days; Thanksgiving fell in it).
+     */
+    static final DayOfWeek WEEKLY_WHOLE_READ_DAY = DayOfWeek.THURSDAY
+
+    /** DAR-BE-431. Today, for the weekly whole read: the UTC day (a US or EU morning run is the same day there). A seam. */
+    static Closure<LocalDate> todayForWeeklyRead = { -> LocalDate.now(ZoneOffset.UTC) }
+
+    static void resetForTests() {
+        todayForWeeklyRead = { -> LocalDate.now(ZoneOffset.UTC) }
+    }
 
     /**
      * DAR-BE-320. The HotWax orders that changed since the basis read (DAR-BE-455: closed, or a line's status moved, between
@@ -1691,7 +1729,8 @@ class NsSuiteQlOrderSupport {
         Map<String, Object> withoutOms = new LinkedHashMap<String, Object>(spec)
         withoutOms.remove("omsStatusConfigId")
         withoutOms.remove("omsShipGroupsField")
-        String problem = keptCopyProblem(withoutOms)
+        // DAR-BE-431: a linked column is read by change through its linked documents' stamps (linkedChangedQueries)
+        String problem = keptCopyProblem(withoutOms, true)
         if (problem) return problem
         String query = (String) spec.get("nsSuiteQlSourceQueryId")
         if (spec.get("omsShipGroupsField")) {
@@ -1730,6 +1769,9 @@ class NsSuiteQlOrderSupport {
         }
         List<String> orderIds = (List<String>) (spec.get("changedOrderIds") ?: [])
         if (orderIds) terms << "${q}${hotwaxOrderColumn(spec)} IN ${inList(orderIds)}".toString()
+        // DAR-BE-431: the orders whose linked documents changed, when one read can name them
+        List<String> linkedIds = (List<String>) (spec.get("linkedChangedIds") ?: [])
+        if (linkedIds) terms << "${q}id IN (${linkedIds.join(', ')})".toString()
         return "AND (${terms.join(' OR ')}) ".toString()
     }
 
@@ -1798,8 +1840,12 @@ class NsSuiteQlOrderSupport {
         return spec
     }
 
-    /** Why the spec's query cannot be kept as a copy read by what changed, or null when it can. */
-    private static String keptCopyProblem(Map<String, Object> spec) {
+    /**
+     * Why the spec's query cannot be kept as a copy read by what changed, or null when it can. linkedReadable (an audit's read
+     * by change, DAR-BE-431) lets linked columns through: that read also reads the orders whose linked documents changed.
+     * A kept copy has no such read and still refuses them.
+     */
+    private static String keptCopyProblem(Map<String, Object> spec, boolean linkedReadable = false) {
         String template = (String) (spec.get("queryTemplate") ?: TEMPLATE_RECORDS)
         if (!KEPT_COPY_TEMPLATES.contains(template)) {
             return ("NetSuite query ${spec.get('nsSuiteQlSourceQueryId')} uses the ${template} template, which cannot be kept as a " +
@@ -1821,7 +1867,7 @@ class NsSuiteQlOrderSupport {
             String col = ((String) f.get("sourceColumn") ?: "").trim()
             [LINKED, LINKED_RECORDS, LINKED_LOCATIONS, LINE_LINKED, DEPOSIT_WHEN].any { it.matcher(col).matches() }
         }.collect { "${it.get('recordFieldName')} (${((String) it.get('sourceColumn')).trim()})".toString() }
-        if (linked) {
+        if (linked && !linkedReadable) {
             return ("NetSuite query ${spec.get('nsSuiteQlSourceQueryId')} cannot be kept as a copy: ${linked.join(', ')} " +
                     "read${linked.size() == 1 ? 's' : ''} other transactions, and neither the header nor the line stamp moves when those do").toString()
         }
@@ -2230,6 +2276,80 @@ class NsSuiteQlOrderSupport {
      * connector's filter parameter, and the side file is Spark's. A conclusion lookup (`conclusionLookup` with lookup keys)
      * still leaves unkeyed lines out, as it always answered: no Keep follows a lookup (Ruling 3b2b-12).
      */
+    /**
+     * DAR-BE-431. The linked document types each link table holds for the spec's linked columns: nexttransactionlink for
+     * LINKED, LINKED_RECORDS, LINKED_LOCATIONS and DEPOSIT_WHEN (a customer deposit), nexttransactionlinelink for LINE_LINKED.
+     * Empty: no linked column.
+     */
+    static Map<String, Set<String>> linkedChangeTypes(Map<String, Object> spec) {
+        Map<String, Set<String>> out = new LinkedHashMap<String, Set<String>>()
+        Closure add = { String table, List<String> types -> out.computeIfAbsent(table, { new LinkedHashSet<String>() }).addAll(types) }
+        ((List<Map<String, Object>>) (spec.get("fields") ?: [])).each { Map<String, Object> f ->
+            String col = ((String) f.get("sourceColumn") ?: "").trim()
+            def m
+            if ((m = LINKED.matcher(col)).matches()) add(LINK_TABLE, m.group(1).split(",").collect { it.trim() })
+            else if ((m = LINKED_RECORDS.matcher(col)).matches()) add(LINK_TABLE, [m.group(1)])
+            else if ((m = LINKED_LOCATIONS.matcher(col)).matches()) add(LINK_TABLE, [m.group(1)])
+            else if (DEPOSIT_WHEN.matcher(col).matches()) add(LINK_TABLE, ["CustDep"])
+            else if ((m = LINE_LINKED.matcher(col)).matches()) add(LINE_LINK_TABLE, [m.group(1)])
+        }
+        return out
+    }
+
+    /**
+     * DAR-BE-431. One query per link table: the window's records (the spec's record type, its dateColumn) that a linked
+     * document of those types follows whose header or any line changed since changedFrom. Both stamps: a customer deposit
+     * applied moves only its line stamp, an invoice applied its header (gorjana 2026-12-09). Paged by l.previousdoc.
+     */
+    static List<String> linkedChangedQueries(Map<String, Object> spec, String fromDate, String toDate) {
+        requireIsoDate(fromDate, "fromDate")
+        requireIsoDate(toDate, "toDate")
+        String from = "TO_DATE('${spec.get('changedFrom')}', 'YYYY-MM-DD')"
+        String dateColumn = (String) spec.get("dateColumn")
+        return linkedChangeTypes(spec).collect { String table, Set<String> types ->
+            ("SELECT DISTINCT l.previousdoc AS id FROM ${table} l JOIN transaction c ON c.id = l.nextdoc " +
+                    "JOIN transaction p ON p.id = l.previousdoc WHERE c.type IN (${types.collect { "'${it}'" }.join(', ')}) " +
+                    "AND (c.lastmodifieddate >= ${from} OR c.id IN (SELECT cl.transaction FROM transactionline cl " +
+                    "WHERE cl.linelastmodifieddate >= ${from})) AND p.type = '${spec.get('recordType')}' " +
+                    "AND p.${dateColumn} >= TO_DATE('${fromDate}', 'YYYY-MM-DD') AND p.${dateColumn} < TO_DATE('${toDate}', 'YYYY-MM-DD') " +
+                    "ORDER BY l.previousdoc").toString()
+        }
+    }
+
+    /**
+     * DAR-BE-431. Before an audit's read by change of a query with linked columns: the orders whose linked documents changed
+     * (linkedChangedQueries). Up to MAX_LOOKUP_KEYS join the change read (spec.linkedChangedIds); more are answered as batches
+     * of MAX_LOOKUP_KEYS to read beside it; more than MAX_LINKED_CHANGED_BATCHES batches is refused, and darpan reads the
+     * whole window. Any other read: no batch, the spec untouched.
+     */
+    private static List<List<String>> readLinkedChanges(Map<String, Object> spec, String fromDate, String toDate, int pageSize,
+                                                        int maxPages, Closure pageFetcher) {
+        if (!spec.get("changedFrom") || !linkedChangeTypes(spec)) return []
+        Set<Long> ids = new TreeSet<Long>()
+        linkedChangedQueries(spec, fromDate, toDate).each { String query ->
+            eachPage(query, pageSize, maxPages, pageFetcher) { List items ->
+                items.each { Object row ->
+                    String id = text(((Map) row).get("id"))
+                    if (!(id ==~ /[0-9]{1,20}/)) throw new IllegalStateException("NetSuite answered a linked order id that is not an internal id: ${id}")
+                    ids.add(id as Long)
+                }
+            }
+        }
+        List<String> all = ids.collect { it.toString() }
+        spec.put("linkedChangedCount", all.size())
+        if (all.size() <= MAX_LOOKUP_KEYS) {
+            if (all) spec.put("linkedChangedIds", all)
+            return []
+        }
+        List<List<String>> batches = all.collate(MAX_LOOKUP_KEYS)
+        if (batches.size() > MAX_LINKED_CHANGED_BATCHES) {
+            throw new IllegalArgumentException(("${CHANGED_READ_REFUSED}: linked records changed on ${all.size()} orders of NetSuite " +
+                    "query ${spec.get('nsSuiteQlSourceQueryId')}, more than the ${MAX_LINKED_CHANGED_BATCHES * MAX_LOOKUP_KEYS} a read by change " +
+                    "takes").toString())
+        }
+        return batches
+    }
+
     static Map<String, Object> streamOrdersToWriter(Writer writer, Map<String, Object> options, Closure pageFetcher) {
         Map<String, Object> spec = (Map<String, Object>) options.get("spec")
         if (spec == null) throw new IllegalArgumentException("a NsSuiteQlSourceQuery spec is required")
@@ -2244,6 +2364,8 @@ class NsSuiteQlOrderSupport {
         // than read here from the clock: a query built from a hidden "now" is not reproducible, and
         // the same run replayed for an audit would quietly answer a different question.
         String asOfDate = (String) options.get("asOfDate")
+        // DAR-BE-431: the orders whose linked documents changed, before the change read is built (it may name them)
+        List<List<String>> linkedBatches = readLinkedChanges(spec, fromDate, toDate, pageSize, maxPages, pageFetcher)
         String query = buildRecordsQuery(spec, fromDate, toDate, asOfDate)
         List<String> warnings = []
         int recordCount = 0
@@ -2257,7 +2379,7 @@ class NsSuiteQlOrderSupport {
         String sliceTable = (String) options.get("sliceTable")
         Long maxId = sliceTable && !spec.get("lookupKeys") ? readMaxId(sliceTable, pageFetcher, warnings) : null
         writer.write('{"records":[')
-        int pageCount = eachPageInIdRanges(query, pageSize, maxPages, pageFetcher, maxId) { List items ->
+        Closure onPage = { List items ->
             List<Map<String, Object>> mapped = items.collect { Object rawRow ->
                 Map<String, Object> row = (Map<String, Object>) rawRow
                 if (usedItems != null) {
@@ -2281,6 +2403,13 @@ class NsSuiteQlOrderSupport {
                 recordCount++
             }
         }
+        int pageCount = eachPageInIdRanges(query, pageSize, maxPages, pageFetcher, maxId, onPage)
+        // DAR-BE-431: each batch of linked-changed orders the change read did not hold, written after it, each record once
+        linkedBatches.each { List<String> batch ->
+            Map<String, Object> batchSpec = new LinkedHashMap<String, Object>(spec)
+            batchSpec.put("linkedBatchIds", batch)
+            pageCount += eachPage(buildRecordsQuery(batchSpec, fromDate, toDate, asOfDate), pageSize, maxPages, pageFetcher, onPage)
+        }
         writer.write('],"metadata":')
         Map<String, Object> metadata = [
                 source       : "NETSUITE_SUITEQL",
@@ -2302,6 +2431,11 @@ class NsSuiteQlOrderSupport {
             metadata.changedFrom = spec.get("changedFrom")
             if (spec.get("liveLineStates")) metadata.liveLineStates = spec.get("liveLineStates")
             if (spec.get("changedOrderIds") != null) metadata.changedOrderCount = ((List) spec.get("changedOrderIds")).size()
+            // DAR-BE-431: the orders read again because a linked document changed, and the batches read beside the change read
+            if (spec.get("linkedChangedCount") != null) {
+                metadata.linkedChangedOrderCount = spec.get("linkedChangedCount")
+                metadata.linkedBatchCount = linkedBatches.size()
+            }
         }
         writer.write(JsonOutput.toJson(metadata))
         writer.write('}')
