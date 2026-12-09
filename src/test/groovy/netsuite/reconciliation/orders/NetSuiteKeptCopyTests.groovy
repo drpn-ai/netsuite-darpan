@@ -65,7 +65,7 @@ class NetSuiteKeptCopyTests {
         assertTrue(dataManagerRoot.path.contains("test-data-manager"), "tests never write the dev datamanager: ${dataManagerRoot}")
         ["datasets", DataManagerSupport.RECONCILIATION_RUNS_PATH].each { new File(dataManagerRoot, it).deleteDir() }
 
-        ec.entity.makeDataLoader().location("component://darpan/data/SecuritySeedData.xml").dummyFks(true).load()
+        ReconciliationSmokeTestSupport.loadSecuritySeed(ec)
         ReconciliationSmokeTestSupport.loadSeedData(ec, "classpath://data/EntityTypeData.xml",
                 "component://moqui-rules/data/RuleSeedData.xml", "component://darpan/data/DarpanSystemSourceSeedData.xml",
                 "component://darpan/data/AutomationSeedData.xml", "component://darpan/data/DatasetSeedData.xml")
